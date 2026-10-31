@@ -10,7 +10,8 @@ const GOOGLE_PROVIDER = "google";
 const YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl";
 const DAILY_QUOTA_BUDGET = 9500;
 const PLAYLIST_CREATE_UNITS = 50;
-const TRACK_MIGRATION_UNITS = 100;
+// Search costs 100 units and playlist insertion costs another 50.
+const TRACK_MIGRATION_UNITS = 150;
 
 interface GoogleTokenResponse {
   access_token?: string;
@@ -76,13 +77,29 @@ export async function handleGoogleOAuthCallback(env: Env, origin: string, code: 
   return safeReturnTo(oauthState.returnTo ?? "/migrate");
 }
 
+class GoogleReconnectError extends Error {}
+
 export async function runYouTubeMigrationBatch(env: Env, limit = 2): Promise<YouTubeBatchResult> {
+  try {
+    return await runYouTubeMigrationBatchInternal(env, limit);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await getLibrary(env).noteYoutubeMigration(message);
+    if (error instanceof GoogleReconnectError) {
+      return { processed: 0, added: 0, skipped: 0, failed: 0, message };
+    }
+    throw error;
+  }
+}
+
+async function runYouTubeMigrationBatchInternal(env: Env, limit: number): Promise<YouTubeBatchResult> {
   const lib = getLibrary(env);
   const status = await lib.youtubeMigrationStatus();
   if (status.status !== "running") return { processed: 0, added: 0, skipped: 0, failed: 0, message: "No migration is running." };
   requireYouTubeConfig(env);
 
   let accessToken = await validGoogleAccessToken(env);
+  await lib.noteYoutubeMigration("Migration running; continuing pending tracks.");
   const today = youtubeQuotaDay();
   let playlistId = status.playlist_id;
   if (!playlistId) {
@@ -118,9 +135,9 @@ export async function runYouTubeMigrationBatch(env: Env, limit = 2): Promise<You
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (isTransientYouTubeError(message)) {
+      if (error instanceof GoogleReconnectError || isTransientYouTubeError(message)) {
         await lib.markYoutubeMigrationItem(track.track_id, { status: "pending", error: message });
-        result.message = "YouTube returned a transient error; this track will retry in a later batch.";
+        result.message = error instanceof GoogleReconnectError ? message : "YouTube returned a transient error; this track will retry in a later batch.";
         break;
       }
       await lib.markYoutubeMigrationItem(track.track_id, { status: "error", error: message });
@@ -204,9 +221,9 @@ export async function validGoogleAccessToken(env: Env): Promise<string> {
   requireGoogleOAuthConfig(env);
   const lib = getLibrary(env);
   const token = await lib.getOAuthToken(GOOGLE_PROVIDER);
-  if (!token) throw new Error("Google OAuth is not connected");
+  if (!token) throw new GoogleReconnectError("Reconnect Google on /migrate to resume: Google OAuth is not connected.");
   if (token.expires_at > Date.now() + 60_000) return token.access_token;
-  if (!token.refresh_token) throw new Error("Google OAuth refresh token is missing; reconnect Google");
+  if (!token.refresh_token) throw new GoogleReconnectError("Reconnect Google on /migrate to resume: the refresh token is missing.");
   const refreshed = await postGoogleToken(new URLSearchParams({
     client_id: env.GOOGLE_OAUTH_CLIENT_ID,
     client_secret: env.GOOGLE_OAUTH_CLIENT_SECRET,
@@ -230,7 +247,12 @@ async function postGoogleToken(body: URLSearchParams): Promise<GoogleTokenRespon
     body,
   });
   const token = await response.json<GoogleTokenResponse>();
-  if (!response.ok) throw new Error(token.error_description ?? token.error ?? `Google token exchange failed: ${response.status}`);
+  if (!response.ok) {
+    if (token.error === "invalid_grant") {
+      throw new GoogleReconnectError("Reconnect Google on /migrate to resume: authorization has expired or been revoked. Already added tracks are preserved.");
+    }
+    throw new Error(`Google token exchange failed (${token.error ?? response.status}): ${token.error_description ?? "Unknown error"}`);
+  }
   return token;
 }
 
