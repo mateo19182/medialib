@@ -16,11 +16,13 @@ import type {
   SearchResult,
   TrackDetail,
   TrackRow,
+  YouTubeMigrationPlaylist,
   YouTubeMigrationStatus,
   YouTubeSyncPlaylist,
   YouTubeSyncRun,
 } from "../db/library";
 import type { MediaItemKind } from "../ingest/types";
+import { PLAYLIST_ITEM_LIMIT } from "../migrate/youtube";
 
 export type MusicView = "artists" | "albums" | "tracks";
 
@@ -204,9 +206,13 @@ export function dashboard(stats: LibraryStats) {
   );
 }
 
-export function migratePage(status: YouTubeMigrationStatus, connected: boolean, message = "") {
+export type GoogleAuthState = "connected" | "expired" | "missing";
+
+export function migratePage(status: YouTubeMigrationStatus, auth: GoogleAuthState, message = "", playlists: YouTubeMigrationPlaylist[] = []) {
   const total = status.items_total || status.pending;
   const pct = total ? Math.round((status.items_done / total) * 100) : 0;
+  const connected = auth !== "missing";
+  const authLabel = { connected: "Google connected", expired: "Google authorization expired", missing: "Google not connected" }[auth];
   return layout(
     "YouTube Music migration · medialib",
     html`
@@ -216,8 +222,8 @@ export function migratePage(status: YouTubeMigrationStatus, connected: boolean, 
         ${message ? html`<div class="bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-3 rounded-lg mb-5 text-sm">${message}</div>` : ""}
         <div class="bg-white border border-slate-200 rounded-xl p-5 space-y-5">
           <div class="flex flex-wrap items-center gap-3">
-            <span class="inline-flex items-center rounded-lg px-3 py-1.5 text-sm ${connected ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"}">
-              Google ${connected ? "connected" : "not connected"}
+            <span class="inline-flex items-center rounded-lg px-3 py-1.5 text-sm ${auth === "connected" ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"}">
+              ${authLabel}
             </span>
             <span class="inline-flex items-center rounded-lg px-3 py-1.5 text-sm bg-slate-100 text-slate-700">Status: ${status.status}</span>
             <span class="inline-flex items-center rounded-lg px-3 py-1.5 text-sm bg-slate-100 text-slate-700">Quota: ${status.quota_used}/9500</span>
@@ -235,7 +241,18 @@ export function migratePage(status: YouTubeMigrationStatus, connected: boolean, 
             <div><dt class="text-slate-500">Failed</dt><dd class="font-semibold">${status.failed}</dd></div>
             <div><dt class="text-slate-500">Pending</dt><dd class="font-semibold">${status.pending}</dd></div>
           </dl>
-          ${status.playlist_url ? html`<a href="${status.playlist_url}" target="_blank" rel="noopener noreferrer" class="inline-flex text-sm font-medium text-emerald-700 hover:underline">Open playlist</a>` : ""}
+          ${playlists.length
+            ? html`<ul class="text-sm space-y-1">
+                ${playlists.map(
+                  (p) => html`<li>
+                    <a href="${p.playlist_url}" target="_blank" rel="noopener noreferrer" class="font-medium text-emerald-700 hover:underline">Open playlist part ${p.part}</a>
+                    <span class="text-slate-500">· ${p.item_count}/${PLAYLIST_ITEM_LIMIT}</span>
+                  </li>`,
+                )}
+              </ul>`
+            : status.playlist_url
+              ? html`<a href="${status.playlist_url}" target="_blank" rel="noopener noreferrer" class="inline-flex text-sm font-medium text-emerald-700 hover:underline">Open playlist</a>`
+              : ""}
           ${status.message ? html`<p class="text-sm text-slate-500">${status.message}</p>` : ""}
           <div class="flex flex-wrap gap-2">
             <a href="/oauth/google/start" class="bg-slate-900 text-white px-4 py-2 rounded-lg text-sm hover:bg-slate-700">${connected ? "Reconnect Google" : "Connect Google"}</a>

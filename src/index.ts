@@ -62,8 +62,14 @@ app.get("/", async (c) => {
 
 app.get("/migrate", async (c) => {
   const lib = getLibrary(c.env);
-  const [status, token] = await Promise.all([lib.youtubeMigrationStatus(), lib.getOAuthToken("google")]);
-  return c.html(migratePage(status, !!token, c.req.query("message") ?? ""));
+  const [status, token, playlists] = await Promise.all([
+    lib.youtubeMigrationStatus(),
+    lib.getOAuthToken("google"),
+    lib.youtubeMigrationPlaylists(),
+  ]);
+  // A stored token can still be revoked; the batch records that as a "Reconnect Google" message.
+  const auth = !token ? "missing" : status.message?.startsWith("Reconnect Google") ? "expired" : "connected";
+  return c.html(migratePage(status, auth, c.req.query("message") ?? "", playlists));
 });
 
 app.get("/youtube-sync", async (c) => {
@@ -80,7 +86,7 @@ app.get("/oauth/google/start", async (c) => {
   try {
     return c.redirect(await googleAuthorizationUrl(c.env, new URL(c.req.url).origin, c.req.query("next") ?? "/migrate"), 302);
   } catch (error) {
-    return c.html(migratePage(await getLibrary(c.env).youtubeMigrationStatus(), false, error instanceof Error ? error.message : String(error)), 500);
+    return c.html(migratePage(await getLibrary(c.env).youtubeMigrationStatus(), "missing", error instanceof Error ? error.message : String(error)), 500);
   }
 });
 

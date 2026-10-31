@@ -272,6 +272,13 @@ export interface YouTubeMigrationStatus {
   finished_at: string | null;
 }
 
+export interface YouTubeMigrationPlaylist {
+  part: number;
+  playlist_id: string;
+  playlist_url: string;
+  item_count: number;
+}
+
 export interface YouTubeMigrationTrack {
   track_id: number;
   query: string;
@@ -500,6 +507,7 @@ export class LibraryDb {
     if (reset) {
       await this.env.DB.batch([
         this.stmt("DELETE FROM youtube_migration_items"),
+        this.stmt("DELETE FROM youtube_migration_playlists"),
         this.stmt("DELETE FROM youtube_migration WHERE id = 1"),
       ]);
     }
@@ -554,13 +562,35 @@ export class LibraryDb {
     );
   }
 
-  async setYoutubeMigrationPlaylist(playlistId: string): Promise<void> {
-    await this.run(
-      `UPDATE youtube_migration
-       SET playlist_id = ?, playlist_url = ?, status = 'running', message = 'Playlist created', updated_at = datetime('now')
-       WHERE id = 1`,
-      [playlistId, `https://music.youtube.com/playlist?list=${playlistId}`],
+  youtubeMigrationPlaylists(): Promise<YouTubeMigrationPlaylist[]> {
+    return this.all<YouTubeMigrationPlaylist>(
+      "SELECT part, playlist_id, playlist_url, item_count FROM youtube_migration_playlists ORDER BY part",
     );
+  }
+
+  currentYoutubeMigrationPlaylist(): Promise<YouTubeMigrationPlaylist | null> {
+    return this.first<YouTubeMigrationPlaylist>(
+      "SELECT part, playlist_id, playlist_url, item_count FROM youtube_migration_playlists ORDER BY part DESC LIMIT 1",
+    );
+  }
+
+  /** Registers a new playlist part and makes it the one the migration fills. */
+  async addYoutubeMigrationPlaylist(part: number, playlistId: string): Promise<YouTubeMigrationPlaylist> {
+    const playlistUrl = `https://music.youtube.com/playlist?list=${playlistId}`;
+    await this.env.DB.batch([
+      this.stmt("INSERT INTO youtube_migration_playlists (part, playlist_id, playlist_url) VALUES (?, ?, ?)", [part, playlistId, playlistUrl]),
+      this.stmt(
+        `UPDATE youtube_migration
+         SET playlist_id = ?, playlist_url = ?, status = 'running', message = ?, updated_at = datetime('now')
+         WHERE id = 1`,
+        [playlistId, playlistUrl, `Playlist part ${part} created`],
+      ),
+    ]);
+    return { part, playlist_id: playlistId, playlist_url: playlistUrl, item_count: 0 };
+  }
+
+  async markYoutubeMigrationPlaylistFull(playlistId: string, limit: number): Promise<void> {
+    await this.run("UPDATE youtube_migration_playlists SET item_count = MAX(item_count, ?) WHERE playlist_id = ?", [limit, playlistId]);
   }
 
   async reserveYoutubeQuota(units: number, day: string, maxUnits = 9500): Promise<boolean> {
@@ -580,15 +610,30 @@ export class LibraryDb {
 
   async markYoutubeMigrationItem(
     trackId: number,
-    result: { status: "pending" | "added" | "skipped" | "error"; videoId?: string | null; videoTitle?: string | null; error?: string | null },
+    result: {
+      status: "pending" | "added" | "skipped" | "error";
+      videoId?: string | null;
+      videoTitle?: string | null;
+      playlistId?: string | null;
+      error?: string | null;
+    },
   ): Promise<void> {
-    await this.run(
+    const update = this.stmt(
       `UPDATE youtube_migration_items
-       SET status = ?, video_id = ?, video_title = ?, error = ?, added_at = CASE WHEN ? = 'added' THEN datetime('now') ELSE added_at END,
+       SET status = ?, video_id = ?, video_title = ?, playlist_id = ?, error = ?,
+           added_at = CASE WHEN ? = 'added' THEN datetime('now') ELSE added_at END,
            updated_at = datetime('now')
        WHERE track_id = ?`,
-      [result.status, result.videoId ?? null, result.videoTitle ?? null, result.error?.slice(0, 500) ?? null, result.status, trackId],
+      [result.status, result.videoId ?? null, result.videoTitle ?? null, result.playlistId ?? null, result.error?.slice(0, 500) ?? null, result.status, trackId],
     );
+    if (result.status === "added" && result.playlistId) {
+      await this.env.DB.batch([
+        update,
+        this.stmt("UPDATE youtube_migration_playlists SET item_count = item_count + 1 WHERE playlist_id = ?", [result.playlistId]),
+      ]);
+    } else {
+      await update.run();
+    }
     await this.refreshYoutubeMigrationCounts(result.error ?? null);
   }
 

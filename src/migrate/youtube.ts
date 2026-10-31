@@ -1,7 +1,7 @@
 import type { Env } from "../types";
 import { getLibrary } from "../types";
 import { normalize } from "../util";
-import type { YouTubeMigrationTrack } from "../db/library";
+import type { YouTubeMigrationPlaylist, YouTubeMigrationTrack } from "../db/library";
 
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -12,6 +12,7 @@ const DAILY_QUOTA_BUDGET = 9500;
 const PLAYLIST_CREATE_UNITS = 50;
 // Search costs 100 units and playlist insertion costs another 50.
 const TRACK_MIGRATION_UNITS = 150;
+export const PLAYLIST_ITEM_LIMIT = 5000;
 
 interface GoogleTokenResponse {
   access_token?: string;
@@ -74,6 +75,7 @@ export async function handleGoogleOAuthCallback(env: Env, origin: string, code: 
     expiresAt: Date.now() + Math.max(0, Number(token.expires_in ?? 3600) - 60) * 1000,
     scope: token.scope ?? YOUTUBE_SCOPE,
   });
+  await lib.noteYoutubeMigration("Google reconnected; the next batch resumes pending tracks.");
   return safeReturnTo(oauthState.returnTo ?? "/migrate");
 }
 
@@ -98,17 +100,9 @@ async function runYouTubeMigrationBatchInternal(env: Env, limit: number): Promis
   if (status.status !== "running") return { processed: 0, added: 0, skipped: 0, failed: 0, message: "No migration is running." };
   requireYouTubeConfig(env);
 
-  let accessToken = await validGoogleAccessToken(env);
+  await validGoogleAccessToken(env);
   await lib.noteYoutubeMigration("Migration running; continuing pending tracks.");
   const today = youtubeQuotaDay();
-  let playlistId = status.playlist_id;
-  if (!playlistId) {
-    if (!(await lib.reserveYoutubeQuota(PLAYLIST_CREATE_UNITS, today, DAILY_QUOTA_BUDGET))) {
-      return { processed: 0, added: 0, skipped: 0, failed: 0, message: "Daily YouTube quota budget reached." };
-    }
-    playlistId = await createPlaylist(accessToken);
-    await lib.setYoutubeMigrationPlaylist(playlistId);
-  }
 
   const tracks = await lib.youtubePendingMigrationTracks(limit);
   if (!tracks.length) {
@@ -117,7 +111,21 @@ async function runYouTubeMigrationBatchInternal(env: Env, limit: number): Promis
   }
 
   const result: YouTubeBatchResult = { processed: 0, added: 0, skipped: 0, failed: 0 };
+  let playlist = await lib.currentYoutubeMigrationPlaylist();
+  const openPlaylistWithRoom = async (): Promise<YouTubeMigrationPlaylist | null> => {
+    if (playlist && playlist.item_count < PLAYLIST_ITEM_LIMIT) return playlist;
+    if (!(await lib.reserveYoutubeQuota(PLAYLIST_CREATE_UNITS, today, DAILY_QUOTA_BUDGET))) return null;
+    const part = (playlist?.part ?? 0) + 1;
+    const playlistId = await createPlaylist(await validGoogleAccessToken(env), part);
+    playlist = await lib.addYoutubeMigrationPlaylist(part, playlistId);
+    return playlist;
+  };
+
   for (const track of tracks) {
+    if (!(await openPlaylistWithRoom())) {
+      result.message = "Daily YouTube quota budget reached.";
+      break;
+    }
     if (!(await lib.reserveYoutubeQuota(TRACK_MIGRATION_UNITS, today, DAILY_QUOTA_BUDGET))) {
       result.message = "Daily YouTube quota budget reached.";
       break;
@@ -128,9 +136,30 @@ async function runYouTubeMigrationBatchInternal(env: Env, limit: number): Promis
         await lib.markYoutubeMigrationItem(track.track_id, { status: "skipped", error: "No YouTube match found" });
         result.skipped++;
       } else {
-        accessToken = await validGoogleAccessToken(env);
-        await addVideoToPlaylist(accessToken, playlistId, match.videoId);
-        await lib.markYoutubeMigrationItem(track.track_id, { status: "added", videoId: match.videoId, videoTitle: match.title });
+        let target = playlist!;
+        try {
+          await addVideoToPlaylist(await validGoogleAccessToken(env), target.playlist_id, match.videoId);
+        } catch (error) {
+          // YouTube can fill up early (manual additions); retry once in the next part so the search isn't wasted.
+          if (!isPlaylistFullError(error)) throw error;
+          await lib.markYoutubeMigrationPlaylistFull(target.playlist_id, PLAYLIST_ITEM_LIMIT);
+          target.item_count = PLAYLIST_ITEM_LIMIT;
+          const next = await openPlaylistWithRoom();
+          if (!next) {
+            await lib.markYoutubeMigrationItem(track.track_id, { status: "pending", error: "Playlist full; waiting for quota to open the next part." });
+            result.message = "Daily YouTube quota budget reached.";
+            break;
+          }
+          target = next;
+          await addVideoToPlaylist(await validGoogleAccessToken(env), target.playlist_id, match.videoId);
+        }
+        await lib.markYoutubeMigrationItem(track.track_id, {
+          status: "added",
+          videoId: match.videoId,
+          videoTitle: match.title,
+          playlistId: target.playlist_id,
+        });
+        target.item_count++;
         result.added++;
       }
     } catch (error) {
@@ -188,13 +217,14 @@ async function searchBestVideo(env: Env, track: YouTubeMigrationTrack): Promise<
   return best && best.score >= 30 ? { videoId: best.videoId, title: best.title } : null;
 }
 
-async function createPlaylist(accessToken: string): Promise<string> {
+async function createPlaylist(accessToken: string, part: number): Promise<string> {
+  const date = new Date().toISOString().slice(0, 10);
   const data = await youtubeJson<{ id?: string }>(`${YOUTUBE_API}/playlists?part=snippet,status`, {
     method: "POST",
     headers: authHeaders(accessToken),
     body: JSON.stringify({
       snippet: {
-        title: `Spotify likes migration ${new Date().toISOString().slice(0, 10)}`,
+        title: part === 1 ? `Spotify likes migration ${date}` : `Spotify likes migration ${date} (part ${part})`,
         description: "Created by medialib from the saved Spotify likes catalog.",
       },
       status: { privacyStatus: "private" },
@@ -276,6 +306,10 @@ function splitArtistNames(value: string): string[] {
 
 function isTransientYouTubeError(message: string): boolean {
   return /\b(409|429|500|502|503|504)\b|SERVICE_UNAVAILABLE|quotaExceeded|rateLimitExceeded/i.test(message);
+}
+
+function isPlaylistFullError(error: unknown): boolean {
+  return error instanceof Error && /playlistContainsMaximumNumberOfVideos|maximum number of items/i.test(error.message);
 }
 
 function youtubeQuotaDay(): string {

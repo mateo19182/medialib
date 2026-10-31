@@ -12,6 +12,7 @@ import youtubeMusicMigration from "../migrations/0009_youtube_music_migration.sq
 import unifiedItemSources from "../migrations/0010_unified_item_sources.sql?raw";
 import youtubeSourceSync from "../migrations/0011_youtube_source_sync.sql?raw";
 import djSets from "../migrations/0012_dj_sets.sql?raw";
+import youtubeMigrationPlaylists from "../migrations/0013_youtube_migration_playlists.sql?raw";
 
 beforeAll(async () => {
   await applyD1Migrations(env.DB, [
@@ -27,5 +28,6 @@ beforeAll(async () => {
     { name: "0010_unified_item_sources.sql", queries: [unifiedItemSources] },
     { name: "0011_youtube_source_sync.sql", queries: [youtubeSourceSync] },
     { name: "0012_dj_sets.sql", queries: [djSets] },
+    { name: "0013_youtube_migration_playlists.sql", queries: [youtubeMigrationPlaylists] },
   ]);
 });
