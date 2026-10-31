@@ -525,6 +525,7 @@ export class LibraryDb {
                 ) AS artists
          FROM tracks t
          LEFT JOIN artists a ON a.id = t.artist_id
+         WHERE NOT EXISTS (SELECT 1 FROM youtube_migration_items i WHERE i.track_id = t.id)
        )
        INSERT OR IGNORE INTO youtube_migration_items (track_id, status, query, title, artists)
        SELECT track_id, 'pending', artists || ' - ' || title, title, artists
@@ -533,9 +534,7 @@ export class LibraryDb {
     );
     await this.run(
       `UPDATE youtube_migration
-       SET status = CASE WHEN (SELECT COUNT(*) FROM youtube_migration_items WHERE status NOT IN ('added', 'skipped', 'error')) = 0 THEN 'done' ELSE 'running' END,
-           started_at = COALESCE(started_at, datetime('now')),
-           finished_at = CASE WHEN (SELECT COUNT(*) FROM youtube_migration_items WHERE status NOT IN ('added', 'skipped', 'error')) = 0 THEN COALESCE(finished_at, datetime('now')) ELSE NULL END,
+       SET started_at = COALESCE(started_at, datetime('now')),
            message = 'Migration queued',
            updated_at = datetime('now')
        WHERE id = 1`,
@@ -598,22 +597,24 @@ export class LibraryDb {
   }
 
   private async refreshYoutubeMigrationCounts(message: string | null = null): Promise<void> {
+    // One pass over the items (D1 bills every row read; separate COUNTs read the table seven times).
     await this.run(
-      `UPDATE youtube_migration
-       SET items_total = (SELECT COUNT(*) FROM youtube_migration_items),
-           items_done = (SELECT COUNT(*) FROM youtube_migration_items WHERE status IN ('added', 'skipped', 'error')),
-           added = (SELECT COUNT(*) FROM youtube_migration_items WHERE status = 'added'),
-           skipped = (SELECT COUNT(*) FROM youtube_migration_items WHERE status = 'skipped'),
-           failed = (SELECT COUNT(*) FROM youtube_migration_items WHERE status = 'error'),
-           status = CASE
-             WHEN (SELECT COUNT(*) FROM youtube_migration_items) = 0 THEN 'done'
-             WHEN (SELECT COUNT(*) FROM youtube_migration_items WHERE status NOT IN ('added', 'skipped', 'error')) = 0 THEN 'done'
-             ELSE 'running'
-           END,
-           finished_at = CASE
-             WHEN (SELECT COUNT(*) FROM youtube_migration_items WHERE status NOT IN ('added', 'skipped', 'error')) = 0 THEN COALESCE(finished_at, datetime('now'))
-             ELSE NULL
-           END,
+      `WITH c AS MATERIALIZED (
+         SELECT COUNT(*) AS total,
+                COALESCE(SUM(status IN ('added', 'skipped', 'error')), 0) AS done,
+                COALESCE(SUM(status = 'added'), 0) AS added,
+                COALESCE(SUM(status = 'skipped'), 0) AS skipped,
+                COALESCE(SUM(status = 'error'), 0) AS failed
+         FROM youtube_migration_items
+       )
+       UPDATE youtube_migration
+       SET items_total = (SELECT total FROM c),
+           items_done = (SELECT done FROM c),
+           added = (SELECT added FROM c),
+           skipped = (SELECT skipped FROM c),
+           failed = (SELECT failed FROM c),
+           status = CASE WHEN (SELECT total - done FROM c) = 0 THEN 'done' ELSE 'running' END,
+           finished_at = CASE WHEN (SELECT total - done FROM c) = 0 THEN COALESCE(finished_at, datetime('now')) ELSE NULL END,
            message = COALESCE(?, message),
            updated_at = datetime('now')
        WHERE id = 1`,
