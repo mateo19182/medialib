@@ -1,11 +1,19 @@
-export const ITEM_KINDS = ["author", "artist", "album", "track", "book", "movie", "series", "anime", "manga", "webtoon", "comic"] as const;
+export const ITEM_KINDS = ["author", "artist", "album", "track", "book", "movie", "series", "anime", "manga", "webtoon", "comic", "dj_set"] as const;
 export type ItemKind = (typeof ITEM_KINDS)[number];
 
 export const VISUAL_KINDS = ["movie", "series", "anime", "manga", "webtoon", "comic"] as const;
 export type VisualKind = (typeof VISUAL_KINDS)[number];
 
+/** Kinds stored in `media_items`: the visual kinds plus DJ sets. */
+export const MEDIA_ITEM_KINDS = [...VISUAL_KINDS, "dj_set"] as const;
+export type MediaItemKind = (typeof MEDIA_ITEM_KINDS)[number];
+
+export function isMediaItemKind(kind: string): kind is MediaItemKind {
+  return (MEDIA_ITEM_KINDS as readonly string[]).includes(kind);
+}
+
 export const PROVIDERS = [
-  "spotify", "youtube", "bandcamp", "goodreads", "myanimelist", "webtoon", "manual",
+  "spotify", "youtube", "soundcloud", "bandcamp", "goodreads", "myanimelist", "webtoon", "manual",
   "deezer", "openlibrary", "tmdb", "musicbrainz", "musicbrainz-release",
   "musicbrainz-recording", "isrc", "isbn", "deezer-artist", "deezer-album",
 ] as const;
@@ -60,5 +68,15 @@ export interface FetchedVisual {
   description?: string;
   coverUrl?: string;
 }
+export interface FetchedDjSet {
+  kind: "dj_set";
+  title: string;
+  artist: string;
+  year?: number;
+  durationMs?: number;
+  description?: string;
+  coverUrl?: string;
+  tags?: string;
+}
 
-export type Fetched = FetchedArtist | FetchedAlbum | FetchedTrack | FetchedBook | FetchedVisual;
+export type Fetched = FetchedArtist | FetchedAlbum | FetchedTrack | FetchedBook | FetchedVisual | FetchedDjSet;

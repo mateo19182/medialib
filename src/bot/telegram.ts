@@ -1,6 +1,6 @@
 import type { Env } from "../types";
 import { getLibrary } from "../types";
-import { READING_STATUSES, type LiveShowInput, type RatableKind, type ReadingStatus } from "../db/library";
+import { READING_STATUSES, type LiveShowInput, type RatableKind, type ReadingStatus, type SaveResult } from "../db/library";
 import { isTextAddKind, type TextAddKind } from "../ingest/text";
 import { liveShows } from "../live-shows";
 
@@ -84,7 +84,8 @@ function send(env: Env, chatId: number, text: string, replyMarkup?: unknown): Pr
 }
 
 const HELP = [
-  "🎵 <b>medialib</b> — send me a Spotify, YouTube, Bandcamp, Goodreads, or MyAnimeList link and I'll save it.",
+  "🎵 <b>medialib</b> — send me a Spotify, YouTube, SoundCloud, Bandcamp, Goodreads, or MyAnimeList link and I'll save it.",
+  "Mixes are saved as tracks first; tap <i>Make it a DJ set</i> when I offer it.",
   "",
   "Commands:",
   "/add — add an item by name (choose its type first)",
@@ -99,7 +100,8 @@ const HELP = [
 ].join("\n");
 
 const ADD_KINDS: { kind: TextAddKind | "live"; label: string }[] = [
-  { kind: "track", label: "🎵 Track" }, { kind: "album", label: "💿 Album" }, { kind: "artist", label: "🎤 Artist" }, { kind: "book", label: "📚 Book" },
+  { kind: "track", label: "🎵 Track" }, { kind: "album", label: "💿 Album" }, { kind: "artist", label: "🎤 Artist" },
+  { kind: "dj_set", label: "🎧 DJ set" }, { kind: "book", label: "📚 Book" },
   { kind: "movie", label: "🎬 Movie" }, { kind: "series", label: "📺 Series" }, { kind: "anime", label: "✨ Anime" }, { kind: "manga", label: "📖 Manga" },
   { kind: "webtoon", label: "Webtoon" }, { kind: "comic", label: "Comic" },
   { kind: "live", label: "🎟️ Live show" },
@@ -111,6 +113,22 @@ function addKeyboard(): { inline_keyboard: { text: string; callback_data: string
     rows[rows.length - 1].push({ text: item.label, callback_data: `add:${item.kind}` });
     return rows;
   }, []) };
+}
+
+/**
+ * A saved link that looks like a mix stays a track until this is tapped —
+ * detection is a suggestion, never a silent reclassification.
+ */
+function djSetKeyboard(result: SaveResult): { inline_keyboard: { text: string; callback_data: string }[][] } | undefined {
+  if (!result.suggestDjSet || result.itemKind !== "track" || !result.itemId) return undefined;
+  return { inline_keyboard: [[{ text: "🎧 Make it a DJ set", callback_data: `djset:${result.itemId}` }]] };
+}
+
+/** DJ sets are entered as "DJ | Title" so the mix keeps its credit. */
+export function parseDjSetEntry(text: string): { creator: string; title: string } {
+  const [first, ...rest] = text.split("|");
+  if (!rest.length) return { creator: "", title: text.trim() };
+  return { creator: first.trim(), title: rest.join("|").trim() };
 }
 
 // --- routing ----------------------------------------------------------------
@@ -141,7 +159,7 @@ async function handleMessage(msg: TgMessage, env: Env): Promise<void> {
       const r = await lib.saveLink(url, "telegram");
       if (!r.ok) await send(env, chatId, `⚠️ ${escapeHtml(r.error ?? "Could not save")}: ${escapeHtml(url)}`);
       else if (r.duplicate) await send(env, chatId, `↩️ Already saved: <b>${escapeHtml(r.title ?? url)}</b>`);
-      else if (r.status === "ok") await send(env, chatId, `✅ Saved <b>${escapeHtml(r.title ?? url)}</b> <i>(${r.itemKind ?? "link"})</i>`);
+      else if (r.status === "ok") await send(env, chatId, `✅ Saved <b>${escapeHtml(r.title ?? url)}</b> <i>(${r.itemKind ?? "link"})</i>`, djSetKeyboard(r));
       else await send(env, chatId, `💾 Saved link (no metadata${r.error ? `: ${escapeHtml(r.error)}` : ""})`);
     } catch (e) {
       await send(env, chatId, `❌ Error: ${escapeHtml(e instanceof Error ? e.message : String(e))}`);
@@ -164,7 +182,8 @@ async function saveLiveShow(text: string, chatId: number, env: Env): Promise<voi
 
 async function saveText(kind: TextAddKind, text: string, chatId: number, env: Env): Promise<void> {
   try {
-    const r = await getLibrary(env).saveText(kind, text, "telegram");
+    const entry = kind === "dj_set" ? parseDjSetEntry(text) : { creator: "", title: text };
+    const r = await getLibrary(env).saveText(kind, entry.title, "telegram", entry.creator);
     if (r.duplicate) return send(env, chatId, `↩️ Already saved: <b>${escapeHtml(r.title ?? text)}</b>`);
     if (!r.ok) return send(env, chatId, `⚠️ ${escapeHtml(r.error ?? "Could not save")}`);
     if (r.status === "ok") return send(env, chatId, `✅ Saved <b>${escapeHtml(r.title ?? text)}</b> <i>(${escapeHtml(kind)})</i>`);
@@ -185,7 +204,7 @@ async function handleCommand(cmd: string, args: string, chatId: number, userId: 
       return send(
         env,
         chatId,
-        `📊 <b>${s.tracks}</b> tracks · <b>${s.artists}</b> artists · <b>${s.albums}</b> albums · <b>${s.books}</b> books\n<b>${s.movies}</b> movies · <b>${s.series}</b> series · <b>${s.anime}</b> anime · <b>${s.manga}</b> manga · <b>${s.webtoons}</b> webtoons · <b>${s.comics}</b> comics\n<b>${s.links}</b> saved links`,
+        `📊 <b>${s.tracks}</b> tracks · <b>${s.artists}</b> artists · <b>${s.albums}</b> albums · <b>${s.djSets}</b> DJ sets · <b>${s.books}</b> books\n<b>${s.movies}</b> movies · <b>${s.series}</b> series · <b>${s.anime}</b> anime · <b>${s.manga}</b> manga · <b>${s.webtoons}</b> webtoons · <b>${s.comics}</b> comics\n<b>${s.links}</b> saved links`,
       );
     }
     case "add": {
@@ -253,15 +272,27 @@ async function handleCallback(callback: TgCallbackQuery, env: Env): Promise<void
     console.error("telegram callback acknowledgement failed", error);
   });
   const chatId = callback.message?.chat.id;
+  if (!chatId) return;
+
+  if (callback.data?.startsWith("djset:")) {
+    const trackId = Number(callback.data.slice(6));
+    const converted = trackId ? await getLibrary(env).convertTrackToDjSet(trackId) : null;
+    return send(env, chatId, converted
+      ? `🎧 Moved <b>${escapeHtml(converted.title)}</b> to your DJ sets.`
+      : "⚠️ That track is no longer there.");
+  }
+
   const kind = callback.data?.startsWith("add:") ? callback.data.slice(4) : "";
-  if (!chatId || (kind !== "live" && !isTextAddKind(kind))) return;
+  if (kind !== "live" && !isTextAddKind(kind)) return;
   if (kind === "live") {
     await getLibrary(env).setTelegramAddMode(chatId, callback.from.id, kind);
     return send(env, chatId, "Send: <b>Artist | YYYY-MM-DD | Venue | City | Summary | Notes | tags</b>\nOnly the artist is required; leave optional columns empty.");
   }
   await getLibrary(env).setTelegramAddMode(chatId, callback.from.id, kind);
   const label = ADD_KINDS.find((item) => item.kind === kind)?.label ?? kind;
-  await send(env, chatId, `${label}: send me its title or name and I'll find the best match.`);
+  await send(env, chatId, kind === "dj_set"
+    ? `${label}: send me <b>DJ | Title</b>, for example <i>Nina Kraviz | Boiler Room Berlin</i>.`
+    : `${label}: send me its title or name and I'll find the best match.`);
 }
 
 /**

@@ -13,7 +13,7 @@ describe("Library DB", () => {
   it("starts empty with a valid schema", async () => {
     const lib = getLibrary(env);
     const stats = await lib.stats();
-    expect(stats).toEqual({ tracks: 0, artists: 0, albums: 0, books: 0, movies: 0, series: 0, anime: 0, manga: 0, webtoons: 0, comics: 0, links: 0, pending: 0 });
+    expect(stats).toEqual({ tracks: 0, artists: 0, albums: 0, books: 0, movies: 0, series: 0, anime: 0, manga: 0, webtoons: 0, comics: 0, djSets: 0, links: 0, pending: 0 });
     expect(await lib.recent(5)).toEqual([]);
   });
 

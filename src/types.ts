@@ -29,6 +29,7 @@ export interface LibraryStats {
   manga: number;
   webtoons: number;
   comics: number;
+  djSets: number;
   links: number;
   pending: number;
 }

@@ -10,6 +10,7 @@ import {
   bookPage,
   booksPage,
   dashboard,
+  djSetsPage,
   editEntryPage,
   favBtn,
   libraryPage,
@@ -202,10 +203,11 @@ app.post("/add", async (c) => {
   const title = String(body.title ?? "").trim();
   const creator = String(body.creator ?? "").trim();
   const artistType = String(body.artistType ?? "musician").trim();
+  const asDjSet = body.asDjSet === "1";
   let result;
   try {
     result = url
-      ? await getLibrary(c.env).saveLink(url, "web")
+      ? await getLibrary(c.env).saveLink(url, "web", { asDjSet })
       : isTextAddKind(kind)
         ? await getLibrary(c.env).saveText(kind, title, "web", creator, artistType as ArtistType)
         : { ok: false, error: "Choose a media type" };
@@ -221,6 +223,27 @@ app.get("/books", async (c) => {
   const status = c.req.query("status") || undefined;
   const result = await getLibrary(c.env).listBooks(PAGE_SIZE, (page - 1) * PAGE_SIZE, { sort, status });
   return c.html(booksPage(result, { sort, status }));
+});
+
+app.get("/dj-sets", async (c) => {
+  const lib = getLibrary(c.env);
+  const page = pageNumber(c.req.query("page"));
+  const sort = c.req.query("sort");
+  const tag = c.req.query("tag") || undefined;
+  const [items, tags] = await Promise.all([
+    lib.listMedia("dj_set", PAGE_SIZE, (page - 1) * PAGE_SIZE, { sort, tag }),
+    lib.mediaTags("dj_set"),
+  ]);
+  return c.html(djSetsPage(items, { sort, tag }, tags));
+});
+
+// Ingestion only ever suggests the DJ-set kind; this applies the confirmation.
+app.post("/convert/dj-set", async (c) => {
+  const body = await c.req.parseBody();
+  const trackId = Number(body.trackId ?? 0);
+  if (!trackId) return c.redirect("/library?view=tracks", 303);
+  const converted = await getLibrary(c.env).convertTrackToDjSet(trackId);
+  return c.redirect(converted ? `/item/${converted.id}` : "/dj-sets", 303);
 });
 
 app.get("/live", async (c) => {
@@ -253,10 +276,46 @@ app.post("/edit/track/:id", async (c) => { const id = Number(c.req.param("id"));
 app.get("/edit/book/:id", async (c) => { const id = Number(c.req.param("id")); const b = await getLibrary(c.env).bookDetail(id); if (!b) return c.notFound(); return c.html(editEntryPage("book", `/book/${id}`, `/edit/book/${id}`, [{ name: "title", label: "Title", value: b.title }, { name: "authors", label: "Authors", value: b.author }, { name: "year", label: "Year", value: b.year, type: "number" }, { name: "publisher", label: "Publisher", value: b.publisher }, { name: "pageCount", label: "Pages", value: b.page_count, type: "number" }, { name: "isbn", label: "ISBN", value: b.isbn }, { name: "description", label: "Description", value: b.description, multiline: true }], `/delete/book/${id}`)); });
 app.post("/edit/book/:id", async (c) => { const id = Number(c.req.param("id")); const b = await c.req.parseBody(); await getLibrary(c.env).updateBook(id, { title: text(b, "title"), authors: text(b, "authors"), year: number(b, "year"), publisher: text(b, "publisher"), pageCount: number(b, "pageCount"), isbn: text(b, "isbn"), description: text(b, "description") }); return c.redirect(`/book/${id}`, 303); });
 
-app.get("/edit/media/:id", async (c) => { const id = Number(c.req.param("id")); const m = await getLibrary(c.env).mediaDetail(id); if (!m) return c.notFound(); return c.html(editEntryPage(m.kind, `/item/${id}`, `/edit/media/${id}`, [{ name: "title", label: "Title", value: m.title }, { name: "year", label: "Year", value: m.year, type: "number" }, { name: "format", label: "Format", value: m.media_format }, { name: "status", label: "Status", value: m.list_status }, { name: "progressCurrent", label: "Progress current", value: m.progress_current, type: "number" }, { name: "progressTotal", label: "Progress total", value: m.progress_total, type: "number" }, { name: "personalScore", label: "Personal score", value: m.personal_score, type: "number" }, { name: "tags", label: "Tags", value: m.tags }, { name: "description", label: "Description", value: m.description, multiline: true }, { name: "notes", label: "Notes", value: m.notes, multiline: true }], `/delete/media/${id}`)); });
+app.get("/edit/media/:id", async (c) => { const id = Number(c.req.param("id")); const m = await getLibrary(c.env).mediaDetail(id); if (!m) return c.notFound(); if (m.kind === "dj_set") return c.redirect(`/edit/dj-set/${id}`, 303); return c.html(editEntryPage(m.kind, `/item/${id}`, `/edit/media/${id}`, [{ name: "title", label: "Title", value: m.title }, { name: "year", label: "Year", value: m.year, type: "number" }, { name: "format", label: "Format", value: m.media_format }, { name: "status", label: "Status", value: m.list_status }, { name: "progressCurrent", label: "Progress current", value: m.progress_current, type: "number" }, { name: "progressTotal", label: "Progress total", value: m.progress_total, type: "number" }, { name: "personalScore", label: "Personal score", value: m.personal_score, type: "number" }, { name: "tags", label: "Tags", value: m.tags }, { name: "description", label: "Description", value: m.description, multiline: true }, { name: "notes", label: "Notes", value: m.notes, multiline: true }], `/delete/media/${id}`)); });
 app.post("/edit/media/:id", async (c) => { const id = Number(c.req.param("id")); const b = await c.req.parseBody(); await getLibrary(c.env).updateMedia(id, { title: text(b, "title"), year: number(b, "year"), format: text(b, "format"), status: text(b, "status"), progressCurrent: number(b, "progressCurrent"), progressTotal: number(b, "progressTotal"), personalScore: number(b, "personalScore"), tags: text(b, "tags"), description: text(b, "description"), notes: text(b, "notes") }); return c.redirect(`/item/${id}`, 303); });
 
-app.post("/delete/:kind/:id", async (c) => { const kind = c.req.param("kind"); if (!["artist", "album", "track", "book", "media"].includes(kind)) return c.notFound(); await getLibrary(c.env).deleteEntry(kind as "artist" | "album" | "track" | "book" | "media", Number(c.req.param("id"))); const destination = kind === "artist" || kind === "album" || kind === "track" ? "/library" : kind === "book" ? "/books" : "/"; return c.redirect(destination, 303); });
+app.get("/edit/dj-set/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const set = await getLibrary(c.env).mediaDetail(id);
+  if (!set || set.kind !== "dj_set") return c.notFound();
+  return c.html(editEntryPage("DJ set", `/item/${id}`, `/edit/dj-set/${id}`, [
+    { name: "title", label: "Title", value: set.title, required: true },
+    { name: "artist", label: "DJ", value: set.artist, required: true },
+    { name: "year", label: "Year", value: set.year, type: "number" },
+    { name: "durationMs", label: "Duration (milliseconds)", value: set.duration_ms, type: "number" },
+    { name: "tags", label: "Genre tags", value: set.tags, hint: "Comma-separated, e.g. techno, ambient." },
+    { name: "coverUrl", label: "Artwork URL", value: set.cover_url },
+    { name: "notes", label: "Tracklist / notes", value: set.notes, multiline: true },
+  ], `/delete/media/${id}`));
+});
+app.post("/edit/dj-set/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const b = await c.req.parseBody();
+  await getLibrary(c.env).updateDjSet(id, {
+    title: text(b, "title"), artist: text(b, "artist"), year: number(b, "year"),
+    durationMs: number(b, "durationMs"), tags: text(b, "tags"), coverUrl: text(b, "coverUrl"), notes: text(b, "notes"),
+  });
+  return c.redirect(`/item/${id}`, 303);
+});
+
+app.post("/delete/:kind/:id", async (c) => {
+  const kind = c.req.param("kind");
+  if (!["artist", "album", "track", "book", "media"].includes(kind)) return c.notFound();
+  const lib = getLibrary(c.env);
+  const id = Number(c.req.param("id"));
+  // Media items span several list pages; read the kind before the row is gone.
+  const mediaKind = kind === "media" ? (await lib.mediaDetail(id))?.kind : undefined;
+  await lib.deleteEntry(kind as "artist" | "album" | "track" | "book" | "media", id);
+  const destination = kind === "artist" || kind === "album" || kind === "track" ? "/library"
+    : kind === "book" ? "/books"
+      : mediaKind === "dj_set" ? "/dj-sets" : "/";
+  return c.redirect(destination, 303);
+});
 
 const liveInput = (body: Record<string, unknown>): LiveShowInput => ({ artist: text(body, "artist"), date: text(body, "date"), dateLabel: text(body, "dateLabel"), venue: text(body, "venue"), city: text(body, "city"), context: text(body, "context"), companions: text(body, "companions"), summary: text(body, "summary"), notes: text(body, "notes"), tags: text(body, "tags") });
 const liveFields = (show?: import("./live-shows").LiveShow) => [{ name: "artist", label: "Artist", value: show?.artist, required: true }, { name: "date", label: "Date", value: show?.date, type: "date" as const }, { name: "dateLabel", label: "Date label", value: show?.dateLabel }, { name: "venue", label: "Venue", value: show?.venue }, { name: "city", label: "City", value: show?.city }, { name: "context", label: "Context", value: show?.context }, { name: "companions", label: "Companions", value: show?.companions }, { name: "summary", label: "Summary", value: show?.summary, multiline: true }, { name: "notes", label: "Notes", value: show?.notes.join("\n"), multiline: true, hint: "One note per line." }, { name: "tags", label: "Tags", value: show?.tags.join(", "), hint: "Comma-separated." }];

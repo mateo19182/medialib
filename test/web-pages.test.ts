@@ -12,6 +12,7 @@ const emptyStats = {
   manga: 0,
   webtoons: 0,
   comics: 0,
+  djSets: 0,
   links: 0,
   pending: 0,
 };

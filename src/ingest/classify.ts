@@ -37,6 +37,11 @@ export function classify(rawUrl: string): Classified | null {
     return null;
   }
 
+  // --- SoundCloud ---
+  if (host === "soundcloud.com" || host === "m.soundcloud.com" || host === "on.soundcloud.com") {
+    return classifySoundCloud(host, path);
+  }
+
   // --- Bandcamp (fetcher lands in M3) ---
   if (host.endsWith(".bandcamp.com")) {
     const m = path.match(/\/(track|album)\/([\w-]+)/);
@@ -76,6 +81,36 @@ export function classify(rawUrl: string): Classified | null {
   }
 
   return null;
+}
+
+/**
+ * SoundCloud paths are `/{user}/{slug}` for a sound and `/{user}/sets/{slug}`
+ * for a playlist; the site's own pages live under a fixed set of first
+ * segments, so anything starting with one of those is not a user profile.
+ */
+const SOUNDCLOUD_RESERVED = new Set([
+  "discover", "search", "stream", "upload", "you", "pages", "tags", "people",
+  "charts", "feed", "settings", "notifications", "messages", "popular", "jobs",
+  "imprint", "mobile", "pro", "terms-of-use", "legal", "premium",
+]);
+
+function classifySoundCloud(host: string, path: string): Classified | null {
+  const segments = path.split("/").filter(Boolean).map((segment) => decodeURIComponent(segment));
+  // on.soundcloud.com/xxxx short links can't be resolved without following the
+  // redirect, which the fetcher does; keep them as an opaque unbound source.
+  if (host === "on.soundcloud.com") {
+    return segments.length === 1
+      ? { provider: "soundcloud", itemKind: null, providerId: segments[0], url: `https://on.soundcloud.com/${segments[0]}` }
+      : null;
+  }
+  const [user, second, third] = segments;
+  if (!user || SOUNDCLOUD_RESERVED.has(user.toLowerCase())) return null;
+  // A playlist ("set", in SoundCloud's vocabulary) is not a catalog entity.
+  if (second === "sets") {
+    return third ? { provider: "soundcloud", itemKind: null, providerId: `${user}/sets/${third}`, url: `https://soundcloud.com/${user}/sets/${third}` } : null;
+  }
+  if (!second || segments.length > 2) return null;
+  return { provider: "soundcloud", itemKind: "track", providerId: `${user}/${second}`, url: `https://soundcloud.com/${user}/${second}` };
 }
 
 /** Strip query/fragment, keep the clean entity URL. */

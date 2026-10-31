@@ -3,7 +3,7 @@ import { normalize } from "../util";
 import { findOpenLibraryBook } from "../enrich/openlibrary";
 
 export type TextAddKind = Exclude<ItemKind, "author">;
-export const TEXT_ADD_KINDS: readonly TextAddKind[] = ["artist", "album", "track", "book", "movie", "series", "anime", "manga", "webtoon", "comic"];
+export const TEXT_ADD_KINDS: readonly TextAddKind[] = ["artist", "album", "track", "book", "movie", "series", "anime", "manga", "webtoon", "comic", "dj_set"];
 
 export function isTextAddKind(value: unknown): value is TextAddKind {
   return typeof value === "string" && TEXT_ADD_KINDS.includes(value as TextAddKind);
@@ -84,6 +84,8 @@ export async function resolveText(kind: TextAddKind, query: string, tmdbToken?: 
     case "book": return openLibrary(query, creator);
     case "anime": case "manga": return jikan(kind, query);
     case "movie": case "series": return tmdb(kind, query, tmdbToken);
-    case "webtoon": case "comic": return null;
+    // No public catalogue indexes webtoons, comics, or DJ sets; these are saved
+    // from the user's own entry.
+    case "webtoon": case "comic": case "dj_set": return null;
   }
 }

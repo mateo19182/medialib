@@ -20,7 +20,7 @@ import type {
   YouTubeSyncPlaylist,
   YouTubeSyncRun,
 } from "../db/library";
-import type { VisualKind } from "../ingest/types";
+import type { MediaItemKind } from "../ingest/types";
 
 export type MusicView = "artists" | "albums" | "tracks";
 
@@ -51,6 +51,7 @@ function layout(title: string, body: HtmlEscapedString | Promise<HtmlEscapedStri
             </a>
             <div class="hidden lg:flex gap-5 text-sm text-slate-300 whitespace-nowrap">
               <a href="/library" class="hover:text-white">Music</a>
+              <a href="/dj-sets" class="hover:text-white">DJ sets</a>
               <a href="/books" class="hover:text-white">Books</a>
               <a href="/movies" class="hover:text-white">Movies</a>
               <a href="/series" class="hover:text-white">Series</a>
@@ -75,6 +76,7 @@ function layout(title: string, body: HtmlEscapedString | Promise<HtmlEscapedStri
           <div class="nav-scroll lg:hidden overflow-x-auto border-t border-white/10" aria-label="Library sections">
             <div class="max-w-6xl mx-auto px-4 sm:px-6 flex gap-5 text-sm text-slate-300 whitespace-nowrap">
               <a href="/library">Music</a>
+              <a href="/dj-sets">DJ sets</a>
               <a href="/books">Books</a>
               <a href="/movies">Movies</a>
               <a href="/series">Series</a>
@@ -173,6 +175,7 @@ const STAT_LABELS: [keyof LibraryStats, string][] = [
   ["manga", "manga"],
   ["webtoons", "webtoons"],
   ["comics", "comics"],
+  ["djSets", "DJ sets"],
 ];
 
 export function dashboard(stats: LibraryStats) {
@@ -322,6 +325,7 @@ export function youtubeSyncPage(playlists: YouTubeSyncPlaylist[], run: YouTubeSy
 export interface ListQuery {
   sort?: string;
   status?: string;
+  tag?: string;
   fav?: boolean;
 }
 
@@ -349,15 +353,18 @@ function filterBar(
     sorts: [string, string][];
     statuses?: [string, string][];
     statusLabel?: string;
+    /** Query parameter the second select writes to (defaults to `status`). */
+    statusParam?: "status" | "tag";
     favToggle?: boolean;
     hidden?: Record<string, string>;
   },
 ) {
   const sort = opts.sorts.some(([value]) => value === query.sort) ? (query.sort as string) : opts.sorts[0][0];
+  const statusParam = opts.statusParam ?? "status";
   return html`<form method="get" action="${path}" class="flex flex-wrap items-center gap-x-3 gap-y-2 mb-5">
     ${Object.entries(opts.hidden ?? {}).map(([name, value]) => html`<input type="hidden" name="${name}" value="${value}" />`)}
     ${filterSelect("sort", "Sort", opts.sorts, sort)}
-    ${opts.statuses ? filterSelect("status", opts.statusLabel ?? "Status", [["", "All"], ...opts.statuses], query.status ?? "") : ""}
+    ${opts.statuses?.length ? filterSelect(statusParam, opts.statusLabel ?? "Status", [["", "All"], ...opts.statuses], query[statusParam] ?? "") : ""}
     ${opts.favToggle
       ? html`<label class="inline-flex items-center gap-1.5 text-sm text-slate-600 border border-slate-200 rounded-lg bg-white px-2.5 min-h-9 cursor-pointer ${query.fav ? "border-rose-200 bg-rose-50 text-rose-600" : ""}">
           <input type="checkbox" name="fav" value="1" ${query.fav ? "checked" : ""} onchange="this.form.requestSubmit ? this.form.requestSubmit() : this.form.submit()" class="accent-rose-500" /> ♥ Favorites
@@ -377,6 +384,19 @@ function pager(page: PageResult<unknown>, path: string) {
     <span class="text-slate-500">Page ${current} of ${pages} · ${page.total} items</span>
     ${current < pages ? html`<a class="text-emerald-700 hover:underline" href="${path}${separator}page=${current + 1}">Next</a>` : html`<span></span>`}
   </nav>`;
+}
+
+/**
+ * Ingestion never reclassifies music on its own; when a save looks like a mix
+ * this offers the one-click confirmation.
+ */
+function djSetPrompt(result: SaveResult) {
+  if (!result.suggestDjSet || result.itemKind !== "track" || !result.itemId) return "";
+  return html`<form method="post" action="/convert/dj-set" class="bg-indigo-50 border border-indigo-200 text-indigo-900 px-4 py-3 rounded-lg mb-5 text-sm flex flex-wrap items-center gap-3">
+    <input type="hidden" name="trackId" value="${result.itemId}" />
+    <span class="flex-1 min-w-48">This looks like a DJ set. Saved as a track for now.</span>
+    <button class="bg-indigo-700 text-white px-3 py-1.5 rounded-lg text-sm hover:bg-indigo-600">Make it a DJ set</button>
+  </form>`;
 }
 
 export function addPage(result?: SaveResult) {
@@ -404,10 +424,12 @@ export function addPage(result?: SaveResult) {
           <a href="/live/add" class="shrink-0 border border-emerald-700 px-3 py-2 rounded-lg text-sm font-medium text-emerald-700 hover:bg-emerald-50">Add live show</a>
         </div>
         ${banner}
+        ${result ? djSetPrompt(result) : ""}
         <form method="post" action="/add" class="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3">
           <div class="grid sm:grid-cols-[10rem_1fr] gap-3">
             <select name="kind" required class="border border-slate-200 rounded-lg px-3 py-2 text-sm bg-white">
               <option value="artist">Artist</option><option value="album">Album</option><option value="track">Track</option>
+              <option value="dj_set">DJ set</option>
               <option value="book">Book</option><option value="movie">Movie</option><option value="series">Series</option>
               <option value="anime">Anime</option><option value="manga">Manga</option>
               <option value="webtoon">Webtoon</option><option value="comic">Comic</option>
@@ -415,17 +437,22 @@ export function addPage(result?: SaveResult) {
             <input name="title" required placeholder="Title or name" autofocus
               class="border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900/10" />
           </div>
-          <input name="creator" placeholder="Artist or author (optional; useful for albums, tracks, and books)"
+          <input name="creator" placeholder="Artist, DJ, or author (optional; useful for albums, tracks, DJ sets, and books)"
             class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900/10" />
           ${artistTypeSelect()}
           <button class="w-full bg-slate-900 text-white px-4 py-2 rounded-lg text-sm hover:bg-slate-700">Find and add</button>
           <p class="text-xs text-slate-500">We'll search the best available catalogue first, then save your entry even when no match is found.</p>
         </form>
         <div class="flex items-center gap-3 my-6 text-xs text-slate-400"><span class="h-px bg-slate-200 flex-1"></span>or add by link<span class="h-px bg-slate-200 flex-1"></span></div>
-        <form method="post" action="/add" class="flex flex-col sm:flex-row gap-2">
-          <input name="url" type="url" required placeholder="https://open.spotify.com/track/..."
-            class="min-w-0 flex-1 border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900/10" />
-          <button class="bg-slate-900 text-white px-4 py-2 rounded-lg text-sm hover:bg-slate-700">Save</button>
+        <form method="post" action="/add" class="space-y-2">
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input name="url" type="url" required placeholder="https://open.spotify.com/track/..."
+              class="min-w-0 flex-1 border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900/10" />
+            <button class="bg-slate-900 text-white px-4 py-2 rounded-lg text-sm hover:bg-slate-700">Save</button>
+          </div>
+          <label class="inline-flex items-center gap-2 text-xs text-slate-500">
+            <input type="checkbox" name="asDjSet" value="1" /> Save as a DJ set (YouTube, SoundCloud, or Bandcamp)
+          </label>
         </form>
       </div>
     `,
@@ -606,7 +633,8 @@ export function booksPage(page: PageResult<BookRow>, query: ListQuery = {}) {
   );
 }
 
-const MEDIA_LABELS: Record<VisualKind, { title: string; empty: string; fallback: string }> = {
+const MEDIA_LABELS: Record<MediaItemKind, { title: string; empty: string; fallback: string }> = {
+  dj_set: { title: "DJ sets", empty: "No DJ sets yet. Send a YouTube, SoundCloud, or Bandcamp mix link.", fallback: "🎧" },
   movie: { title: "Movies", empty: "No movies yet.", fallback: "🎬" },
   series: { title: "Series", empty: "No series yet.", fallback: "▣" },
   anime: { title: "Anime", empty: "No anime yet. Add a MyAnimeList anime link.", fallback: "◉" },
@@ -625,7 +653,77 @@ const MEDIA_SORT_OPTIONS: [string, string][] = [
 
 const titleCase = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
 
-export function mediaListPage(kind: VisualKind, page: PageResult<MediaRow>, query: ListQuery = {}, statuses: string[] = []) {
+const DJ_SET_SORT_OPTIONS: [string, string][] = [
+  ["recent", "Recently added"],
+  ["title", "Title A–Z"],
+  ["artist", "DJ A–Z"],
+  ["rating", "Top rated"],
+  ["longest", "Longest"],
+  ["year", "Newest"],
+];
+
+/** Path for a media kind's list page. */
+export function mediaListPath(kind: MediaItemKind): string {
+  return kind === "movie" ? "/movies"
+    : kind === "series" ? "/series"
+      : kind === "webtoon" ? "/webtoons"
+        : kind === "comic" ? "/comics"
+          : kind === "dj_set" ? "/dj-sets"
+            : `/${kind}`;
+}
+
+const tagList = (tags: string | null) => (tags ?? "").split(",").map((tag) => tag.trim()).filter(Boolean);
+
+/** DJ sets read as a list: square artwork, the DJ, and how long the mix runs. */
+function djSetRows(sets: MediaRow[]) {
+  return html`<div class="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
+    ${sets.map(
+      (set) => html`
+        <div class="flex items-center gap-3 px-3 sm:px-4 py-3">
+          <a href="/item/${set.id}" class="shrink-0">
+            ${mediaSrc(set.cover_key, set.cover_url)
+              ? html`<img loading="lazy" decoding="async" src="${mediaSrc(set.cover_key, set.cover_url)}" alt="" class="w-12 h-12 rounded-lg object-cover bg-slate-100" />`
+              : html`<span class="w-12 h-12 rounded-lg bg-slate-100 flex items-center justify-center text-slate-300">🎧</span>`}
+          </a>
+          <span class="min-w-0 flex-1">
+            <a href="/item/${set.id}" class="block text-sm font-medium truncate hover:underline">${set.title}</a>
+            <span class="block text-xs text-slate-500 truncate">
+              ${set.artist_id && set.artist ? html`<a href="/artist/${set.artist_id}" class="hover:underline">${set.artist}</a>` : "Unknown DJ"}
+              ${set.year ? ` · ${set.year}` : ""}
+            </span>
+            ${tagList(set.tags).length
+              ? html`<span class="flex flex-wrap gap-1 mt-1">${tagList(set.tags).map((tag) => html`<a href="/dj-sets?tag=${encodeURIComponent(tag)}" class="text-[11px] rounded-full bg-slate-100 px-2 py-0.5 text-slate-500 hover:bg-slate-200">${tag}</a>`)}</span>`
+              : ""}
+          </span>
+          <span class="flex items-center gap-3 shrink-0">
+            ${stars("media", set.id, set.rating)}
+            <span class="text-xs text-slate-400 tabular-nums w-12 text-right">${fmtDuration(set.duration_ms)}</span>
+          </span>
+        </div>
+      `,
+    )}
+  </div>`;
+}
+
+export function djSetsPage(page: PageResult<MediaRow>, query: ListQuery = {}, tags: string[] = []) {
+  const body = page.items.length
+    ? djSetRows(page.items)
+    : html`<p class="text-slate-500 text-sm">${MEDIA_LABELS.dj_set.empty} <a class="underline" href="/add">Add a link</a>.</p>`;
+  return layout(
+    "DJ sets · medialib",
+    html`<h1 class="text-2xl font-bold tracking-tight mb-1">DJ sets</h1>
+      <p class="text-sm text-slate-500 mb-4">Mixes and live sets saved from YouTube, SoundCloud, and Bandcamp.</p>
+      ${filterBar("/dj-sets", query, {
+        sorts: DJ_SET_SORT_OPTIONS,
+        statuses: tags.map((tag): [string, string] => [tag, tag]),
+        statusLabel: "Tag",
+        statusParam: "tag",
+      })}
+      ${body}${pager(page, withQuery("/dj-sets", { sort: query.sort, tag: query.tag }))}`,
+  );
+}
+
+export function mediaListPage(kind: MediaItemKind, page: PageResult<MediaRow>, query: ListQuery = {}, statuses: string[] = []) {
   const items = page.items;
   const label = MEDIA_LABELS[kind];
   const body = items.length
@@ -649,7 +747,7 @@ export function mediaListPage(kind: VisualKind, page: PageResult<MediaRow>, quer
         )}
       </div>`
     : html`<p class="text-slate-500 text-sm">${label.empty} <a class="underline" href="/add">Add a link</a>.</p>`;
-  const path = kind === "movie" ? "/movies" : kind === "series" ? "/series" : kind === "webtoon" ? "/webtoons" : kind === "comic" ? "/comics" : `/${kind}`;
+  const path = mediaListPath(kind);
   const statusOptions: [string, string][] = [
     ["todo", "Not finished"],
     ...statuses.map((status): [string, string] => [status, titleCase(status)]),
@@ -665,30 +763,44 @@ export function mediaListPage(kind: VisualKind, page: PageResult<MediaRow>, quer
 export function mediaItemPage(item: MediaDetail) {
   const cover = mediaSrc(item.cover_key, item.cover_url);
   const label = MEDIA_LABELS[item.kind];
-  const meta = [item.kind, item.media_format, item.year].filter(Boolean).join(" · ");
+  const isDjSet = item.kind === "dj_set";
+  const meta = isDjSet
+    ? ["DJ set", fmtDuration(item.duration_ms), item.year].filter(Boolean).join(" · ")
+    : [item.kind, item.media_format, item.year].filter(Boolean).join(" · ");
   const listMeta = [item.list_status, mediaProgress(item), item.personal_score ? `${item.personal_score}/10` : ""].filter(Boolean).join(" · ");
+  // A mix's artwork is square; the visual kinds use poster proportions.
+  const coverShape = isDjSet ? "aspect-square" : "aspect-[2/3]";
   return layout(
     `${item.title} · medialib`,
     html`
-      <a href="/${item.kind === "movie" ? "movies" : item.kind === "webtoon" ? "webtoons" : item.kind === "comic" ? "comics" : item.kind}" class="text-sm text-slate-500 hover:underline">← ${label.title}</a>
+      <a href="${mediaListPath(item.kind)}" class="text-sm text-slate-500 hover:underline">← ${label.title}</a>
       <div class="flex flex-col sm:flex-row gap-6 mt-3">
         <div class="shrink-0 w-40 mx-auto sm:mx-0">
           ${cover
-            ? html`<img loading="lazy" decoding="async" src="${cover}" alt="" class="w-40 rounded-xl object-cover bg-slate-100" />`
-            : html`<div class="w-40 aspect-[2/3] rounded-xl bg-slate-100 flex items-center justify-center text-slate-300 text-3xl">${label.fallback}</div>`}
+            ? html`<img loading="lazy" decoding="async" src="${cover}" alt="" class="w-40 ${isDjSet ? "aspect-square" : ""} rounded-xl object-cover bg-slate-100" />`
+            : html`<div class="w-40 ${coverShape} rounded-xl bg-slate-100 flex items-center justify-center text-slate-300 text-3xl">${label.fallback}</div>`}
         </div>
         <div class="min-w-0 flex-1">
           <h1 class="text-2xl font-bold tracking-tight">${item.title}</h1>
-          <a href="/edit/media/${item.id}" class="inline-block mt-2 text-sm text-emerald-700 hover:underline">Edit</a>
+          <a href="${isDjSet ? `/edit/dj-set/${item.id}` : `/edit/media/${item.id}`}" class="inline-block mt-2 text-sm text-emerald-700 hover:underline">Edit</a>
+          ${isDjSet
+            ? html`<p class="text-sm text-slate-500 mt-1">${item.artist_id && item.artist
+                ? html`<a href="/artist/${item.artist_id}" class="hover:underline">${item.artist}</a>`
+                : "Unknown DJ"}</p>`
+            : ""}
           ${meta ? html`<p class="text-sm text-slate-500 mt-1">${meta}</p>` : ""}
           ${listMeta ? html`<p class="text-sm text-emerald-700 mt-1">${listMeta}</p>` : ""}
           <div class="flex flex-wrap items-center gap-3 mt-4">
             <span class="text-sm text-slate-600 flex items-center gap-2">Rating ${stars("media", item.id, item.rating)}</span>
-            ${item.provider_url ? html`<a href="${item.provider_url}" target="_blank" rel="noopener" class="text-sm text-emerald-600 hover:underline">${item.provider ?? "source"}</a>` : ""}
+            ${item.provider_url ? html`<a href="${item.provider_url}" target="_blank" rel="noopener" class="text-sm text-emerald-600 hover:underline">${isDjSet ? `Play on ${item.provider ?? "source"}` : item.provider ?? "source"}</a>` : ""}
           </div>
           ${item.description ? html`<p class="text-sm text-slate-600 mt-5 leading-relaxed">${item.description}</p>` : ""}
-          ${item.notes ? html`<p class="text-sm text-slate-600 mt-5 leading-relaxed">${item.notes}</p>` : ""}
-          ${item.tags ? html`<p class="text-xs text-slate-400 mt-4">${item.tags}</p>` : ""}
+          ${item.notes ? html`<p class="text-sm text-slate-600 mt-5 leading-relaxed whitespace-pre-line">${item.notes}</p>` : ""}
+          ${tagList(item.tags).length
+            ? html`<p class="flex flex-wrap gap-1.5 mt-4">${tagList(item.tags).map((tag) => (isDjSet
+                ? html`<a href="/dj-sets?tag=${encodeURIComponent(tag)}" class="text-[11px] rounded-full bg-slate-100 px-2 py-1 text-slate-500 hover:bg-slate-200">${tag}</a>`
+                : html`<span class="text-[11px] rounded-full bg-slate-100 px-2 py-1 text-slate-500">${tag}</span>`))}</p>`
+            : ""}
         </div>
       </div>
     `,
@@ -858,13 +970,18 @@ export function trackPage(detail: TrackDetail) {
           <span class="text-sm text-slate-600 flex items-center gap-2">Rating ${stars("track", track.id, track.rating)}</span>
           ${favBtn(track.id, !!track.favorite)}
         </div>
+        <form method="post" action="/convert/dj-set" class="mt-6"
+          onsubmit="return confirm('Move this track into your DJ sets?')">
+          <input type="hidden" name="trackId" value="${track.id}" />
+          <button class="text-sm text-indigo-700 hover:underline">Move to DJ sets</button>
+        </form>
       </div>
     `,
   );
 }
 
 export function artistPage(detail: ArtistDetail) {
-  const { artist, albums, tracks } = detail;
+  const { artist, albums, tracks, djSets } = detail;
   return layout(
     `${artist.name} · medialib`,
     html`
@@ -882,6 +999,10 @@ export function artistPage(detail: ArtistDetail) {
       ${albums.length
         ? html`<h2 class="font-semibold mb-2">Albums</h2>
             <div class="mb-8">${albumGrid(albums)}</div>`
+        : ""}
+      ${djSets.length
+        ? html`<h2 class="font-semibold mb-2">DJ sets</h2>
+            <div class="mb-8">${djSetRows(djSets)}</div>`
         : ""}
       ${tracks.length
         ? html`<h2 class="font-semibold mb-2">Tracks</h2>${trackRows(tracks)}`

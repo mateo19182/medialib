@@ -3,10 +3,11 @@
 [Source](https://github.com/mateo19182/medialib) | [Private deployment](https://medialib.m19182.dev)
 
 Self-hosted personal media library on Cloudflare. Save music (Spotify / YouTube /
-Bandcamp), books (Goodreads), anime/manga (MyAnimeList), and webtoons (WEBTOON)
+SoundCloud / Bandcamp), DJ sets (YouTube / SoundCloud / Bandcamp), books
+(Goodreads), anime/manga (MyAnimeList), and webtoons (WEBTOON)
 by sending a link to
 a Telegram bot or adding it in the web UI. The Add page also accepts a manual
-artist, album, track, book, movie, series, anime, manga, webtoon, or comic entry; the app fetches rich metadata,
+artist, album, track, DJ set, book, movie, series, anime, manga, webtoon, or comic entry; the app fetches rich metadata,
 enriches it, caches artwork in R2, and lets you browse, rate, and migrate your
 music to YouTube Music.
 
@@ -62,6 +63,28 @@ Deezer (music), Open Library (books), TMDB (movies and series), or Jikan
 (anime and manga); if it cannot confirm a match, it saves the text as an
 unverified item instead.
 
+## DJ sets
+
+Mixes live at `/dj-sets` as their own item kind, credited to a DJ and taggable
+by genre, with a free-text field for a tracklist.
+
+A URL alone cannot distinguish a mix from a song, so **ingestion always saves
+music as music** and only offers to reclassify it: when a saved YouTube,
+SoundCloud, or Bandcamp track has a mix-shaped title (`DJ set`, `b2b`, `Boiler
+Room`, `HÖR`, `Essential Mix`, `Podcast 412`, …) or runs 30 minutes or longer,
+the bot replies with a **Make it a DJ set** button and the Add page shows the
+same prompt. Nothing is reclassified without that tap. Any track can also be
+moved later from its track page, and the Add page's link form has a
+"Save as a DJ set" checkbox to skip the round trip.
+
+To add one by hand, pick **DJ set** on `/add` (using the creator field for the
+DJ) or send `/add` to the bot and reply with `DJ | Title`.
+
+SoundCloud needs no credentials: sound pages are read from their og: tags and
+inlined hydration payload, with SoundCloud's oEmbed endpoint as a fallback.
+SoundCloud playlists (`/user/sets/...`) are recorded as links only, like
+YouTube playlists.
+
 Use `/live` to add a live show. The bot will prompt for a pipe-separated entry:
 `Artist | YYYY-MM-DD | Venue | City | Summary | Notes | tags`. Only the artist
 is required. The same form is available from the `Add live show` button on
@@ -73,7 +96,7 @@ Linkwarden is the source of truth for saved links. The app links directly to the
 Linkwarden interface and does not proxy or copy bookmarks into D1.
 
 The catalog uses one `ItemKind` vocabulary (`author`, `artist`, `album`, `track`, `book`,
-`movie`, `series`, `anime`, `manga`, `webtoon`, and `comic`) and one provider
+`movie`, `series`, `anime`, `manga`, `webtoon`, `comic`, and `dj_set`) and one provider
 axis. Saved links and provider-owned identifiers live together in
 `item_sources`; a non-null `saved_at` marks a source explicitly saved by the
 user. MusicBrainz/Deezer enrich music, Open Library enriches books, Jikan

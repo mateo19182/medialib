@@ -1,7 +1,8 @@
 import type { Env, LibraryStats } from "../types";
 import { classify, fetchMetadata } from "../ingest";
 import type { Fetched } from "../ingest";
-import type { ArtistType, Classified, FetchedBook, FetchedVisual, ItemKind, Provider, VisualKind } from "../ingest/types";
+import { fetchedLooksLikeDjSet, trackToDjSet } from "../ingest/djset";
+import type { ArtistType, Classified, FetchedBook, FetchedDjSet, FetchedVisual, ItemKind, MediaItemKind, Provider, VisualKind } from "../ingest/types";
 import { normalize, splitArtists } from "../util";
 import * as mb from "../enrich/musicbrainz";
 import { enrichBook } from "../enrich/openlibrary";
@@ -30,8 +31,11 @@ export interface SaveResult {
   linkId?: number;
   status?: string;
   itemKind?: ItemKind | null;
+  itemId?: number | null;
   title?: string;
   error?: string;
+  /** The saved music looks like a DJ set; the caller may offer to reclassify it. */
+  suggestDjSet?: boolean;
 }
 
 export interface CompoundArtistRepairResult {
@@ -134,6 +138,7 @@ export interface ArtistDetail {
   artist: { id: number; name: string; artist_type: ArtistType; image_url: string | null; image_key: string | null; genres: string | null };
   albums: AlbumRow[];
   tracks: TrackRow[];
+  djSets: MediaRow[];
 }
 
 export interface BookRow {
@@ -148,7 +153,7 @@ export interface BookRow {
 
 export interface MediaRow {
   id: number;
-  kind: VisualKind;
+  kind: MediaItemKind;
   title: string;
   cover_url: string | null;
   cover_key: string | null;
@@ -159,6 +164,11 @@ export interface MediaRow {
   progress_current: number | null;
   progress_total: number | null;
   personal_score: number | null;
+  /** DJ sets only: the credited DJ and the mix length. */
+  artist_id: number | null;
+  artist: string | null;
+  duration_ms: number | null;
+  tags: string | null;
 }
 
 export interface MediaDetail extends MediaRow {
@@ -166,7 +176,6 @@ export interface MediaDetail extends MediaRow {
   provider_url: string | null;
   description: string | null;
   notes: string | null;
-  tags: string | null;
 }
 
 export interface LiveShowInput {
@@ -216,11 +225,20 @@ const BOOK_SORTS: Record<string, string> = {
   recent: "b.id DESC",
 };
 const MEDIA_SORTS: Record<string, string> = {
-  title: "title COLLATE NOCASE",
-  year: "year IS NULL, year DESC, title COLLATE NOCASE",
-  rating: "rating IS NULL, rating DESC, title COLLATE NOCASE",
-  score: "personal_score IS NULL, personal_score DESC, title COLLATE NOCASE",
-  recent: "created_at DESC, id DESC",
+  title: "media.title COLLATE NOCASE",
+  year: "media.year IS NULL, media.year DESC, media.title COLLATE NOCASE",
+  rating: "media.rating IS NULL, media.rating DESC, media.title COLLATE NOCASE",
+  score: "media.personal_score IS NULL, media.personal_score DESC, media.title COLLATE NOCASE",
+  recent: "media.created_at DESC, media.id DESC",
+};
+/** DJ sets sort by their DJ and length instead of by list progress. */
+const DJ_SET_SORTS: Record<string, string> = {
+  recent: "media.created_at DESC, media.id DESC",
+  title: "media.title COLLATE NOCASE",
+  artist: "artist IS NULL, artist COLLATE NOCASE, media.title COLLATE NOCASE",
+  rating: "media.rating IS NULL, media.rating DESC, media.title COLLATE NOCASE",
+  longest: "media.duration_ms IS NULL, media.duration_ms DESC, media.title COLLATE NOCASE",
+  year: "media.year IS NULL, media.year DESC, media.title COLLATE NOCASE",
 };
 const pickSort = (sorts: Record<string, string>, key: string | undefined): string =>
   sorts[key ?? ""] ?? Object.values(sorts)[0];
@@ -383,9 +401,10 @@ export class LibraryDb {
       (SELECT COUNT(*) FROM media_items WHERE kind = 'manga') AS manga,
       (SELECT COUNT(*) FROM media_items WHERE kind = 'webtoon') AS webtoons,
       (SELECT COUNT(*) FROM media_items WHERE kind = 'comic') AS comics,
+      (SELECT COUNT(*) FROM media_items WHERE kind = 'dj_set') AS djSets,
       (SELECT COUNT(*) FROM item_sources WHERE saved_at IS NOT NULL) AS links,
       (SELECT COUNT(*) FROM enrich_queue) AS pending`);
-    return row ?? { tracks: 0, artists: 0, albums: 0, books: 0, movies: 0, series: 0, anime: 0, manga: 0, webtoons: 0, comics: 0, links: 0, pending: 0 };
+    return row ?? { tracks: 0, artists: 0, albums: 0, books: 0, movies: 0, series: 0, anime: 0, manga: 0, webtoons: 0, comics: 0, djSets: 0, links: 0, pending: 0 };
   }
 
   recent(limit = 20): Promise<RecentLink[]> {
@@ -950,7 +969,15 @@ export class LibraryDb {
        ORDER BY t.title COLLATE NOCASE`,
       [id, id],
     );
-    return { artist, albums, tracks };
+    const djSets = await this.all<MediaRow>(
+      `SELECT ${LibraryDb.MEDIA_COLUMNS}
+       FROM media_items AS media
+       LEFT JOIN artists AS artist ON artist.id = media.artist_id
+       WHERE media.kind = 'dj_set' AND media.artist_id = ?
+       ORDER BY media.created_at DESC, media.id DESC`,
+      [id],
+    );
+    return { artist, albums, tracks, djSets };
   }
 
   async albumDetail(id: number): Promise<AlbumDetail | null> {
@@ -1068,27 +1095,38 @@ export class LibraryDb {
     );
   }
 
-  /** Visual media by category, for /movies, /series, /anime, /manga, /webtoons, /comics. */
-  listMedia(kind: VisualKind, limit = 50, offset = 0, opts: { sort?: string; status?: string } = {}): Promise<PageResult<MediaRow>> {
-    let where = "WHERE kind = ?";
+  /** The columns every media list and detail view selects. */
+  private static readonly MEDIA_COLUMNS =
+    `media.id, media.kind, media.title, media.cover_url, media.cover_key, media.year, media.rating,
+     media.media_format, media.list_status, media.progress_current, media.progress_total, media.personal_score,
+     media.artist_id, media.duration_ms, media.tags, artist.name AS artist`;
+
+  /** Media items by category, for /movies, /series, /anime, /manga, /webtoons, /comics, /dj-sets. */
+  listMedia(kind: MediaItemKind, limit = 50, offset = 0, opts: { sort?: string; status?: string; tag?: string } = {}): Promise<PageResult<MediaRow>> {
+    let where = "WHERE media.kind = ?";
     const args: SqlValue[] = [kind];
     if (opts.status === "todo") {
-      where += ` AND (list_status IS NULL OR lower(list_status) NOT IN (${DONE_STATUSES.map(() => "?").join(", ")}))`;
+      where += ` AND (media.list_status IS NULL OR lower(media.list_status) NOT IN (${DONE_STATUSES.map(() => "?").join(", ")}))`;
       args.push(...DONE_STATUSES);
     } else if (opts.status) {
-      where += " AND list_status = ?";
+      where += " AND media.list_status = ?";
       args.push(opts.status);
     }
+    if (opts.tag) {
+      // tags is a comma-separated free-text field; match whole entries only.
+      where += " AND ', ' || lower(media.tags) || ',' LIKE ?";
+      args.push(`%, ${opts.tag.trim().toLowerCase()},%`);
+    }
+    const sorts = kind === "dj_set" ? DJ_SET_SORTS : MEDIA_SORTS;
+    const from = "FROM media_items AS media LEFT JOIN artists AS artist ON artist.id = media.artist_id";
     return this.page<MediaRow>(
-      `SELECT id, kind, title, cover_url, cover_key, year, rating,
-              media_format, list_status, progress_current, progress_total, personal_score
-       FROM media_items ${where} ORDER BY ${pickSort(MEDIA_SORTS, opts.sort)}`,
-      `SELECT COUNT(*) AS value FROM media_items ${where}`, args, limit, offset,
+      `SELECT ${LibraryDb.MEDIA_COLUMNS} ${from} ${where} ORDER BY ${pickSort(sorts, opts.sort)}`,
+      `SELECT COUNT(*) AS value ${from} ${where}`, args, limit, offset,
     );
   }
 
   /** Distinct list_status values present for a media kind, for the filter dropdown. */
-  async mediaStatuses(kind: VisualKind): Promise<string[]> {
+  async mediaStatuses(kind: MediaItemKind): Promise<string[]> {
     const rows = await this.all<{ value: string }>(
       "SELECT DISTINCT list_status AS value FROM media_items WHERE kind = ? AND list_status IS NOT NULL AND list_status != '' ORDER BY 1",
       [kind],
@@ -1096,13 +1134,30 @@ export class LibraryDb {
     return rows.map((row) => row.value);
   }
 
+  /** Distinct comma-separated tags present for a media kind, for the filter dropdown. */
+  async mediaTags(kind: MediaItemKind): Promise<string[]> {
+    const rows = await this.all<{ tags: string }>(
+      "SELECT tags FROM media_items WHERE kind = ? AND tags IS NOT NULL AND tags != ''",
+      [kind],
+    );
+    const seen = new Map<string, string>();
+    for (const row of rows) {
+      for (const tag of splitComma(row.tags)) {
+        const key = tag.toLowerCase();
+        if (!seen.has(key)) seen.set(key, tag);
+      }
+    }
+    return [...seen.values()].sort((a, b) => a.localeCompare(b));
+  }
+
   mediaDetail(id: number): Promise<MediaDetail | null> {
     return this.first<MediaDetail>(
-      `SELECT media.id, media.kind, media.title, media.cover_url, media.cover_key, media.year, media.description, media.rating,
+      `SELECT ${LibraryDb.MEDIA_COLUMNS}, media.description, media.notes,
               (SELECT provider FROM item_sources WHERE item_kind = media.kind AND item_id = media.id ORDER BY is_primary DESC, saved_at DESC LIMIT 1) AS provider,
-              (SELECT url FROM item_sources WHERE item_kind = media.kind AND item_id = media.id ORDER BY is_primary DESC, saved_at DESC LIMIT 1) AS provider_url,
-              media_format, list_status, progress_current, progress_total, personal_score, notes, tags
-       FROM media_items AS media WHERE media.id = ?`,
+              (SELECT url FROM item_sources WHERE item_kind = media.kind AND item_id = media.id ORDER BY is_primary DESC, saved_at DESC LIMIT 1) AS provider_url
+       FROM media_items AS media
+       LEFT JOIN artists AS artist ON artist.id = media.artist_id
+       WHERE media.id = ?`,
       [id],
     );
   }
@@ -1162,6 +1217,20 @@ export class LibraryDb {
     );
   }
 
+  /** DJ sets carry a DJ credit and a length instead of format/progress fields. */
+  async updateDjSet(id: number, input: { title: string; artist: string; year?: number | null; durationMs?: number | null; tags?: string; notes?: string; coverUrl?: string }): Promise<void> {
+    const title = input.title.trim();
+    if (!title) throw new Error("Title is required");
+    const artistId = await this.getOrCreateArtist(input.artist.trim() || "Unknown");
+    await this.run(
+      `UPDATE media_items SET title = ?, normalized_title = ?, artist_id = ?, year = ?, duration_ms = ?, tags = ?, notes = ?,
+         cover_url = ?, cover_key = CASE WHEN COALESCE(cover_url, '') = COALESCE(?, '') THEN cover_key ELSE NULL END
+       WHERE id = ? AND kind = 'dj_set'`,
+      [title, normalize(title), artistId, input.year ?? null, input.durationMs ?? null, input.tags?.trim() || null, input.notes?.trim() || null, input.coverUrl?.trim() || null, input.coverUrl?.trim() || null, id],
+    );
+    await this.enqueueEnrich("dj_set", id);
+  }
+
   async seedLiveShows(shows: LiveShow[]): Promise<void> {
     const count = Number(await this.scalar("SELECT COUNT(*) AS value FROM live_shows"));
     if (count) return;
@@ -1218,6 +1287,7 @@ export class LibraryDb {
       statements.push(
         this.stmt("UPDATE albums SET artist_id = NULL WHERE artist_id = ?", [id]),
         this.stmt("UPDATE tracks SET artist_id = NULL WHERE artist_id = ?", [id]),
+        this.stmt("UPDATE media_items SET artist_id = NULL WHERE artist_id = ?", [id]),
         this.stmt("DELETE FROM track_artists WHERE artist_id = ?", [id]),
       );
     }
@@ -1275,7 +1345,12 @@ export class LibraryDb {
           SELECT 1 FROM book_authors ba JOIN authors a ON a.id = ba.author_id WHERE ba.book_id = b.id AND a.normalized_name LIKE ?
         )
       UNION ALL
-      SELECT 'media', id, title, kind || CASE WHEN year IS NULL THEN '' ELSE ' · ' || year END FROM media_items WHERE normalized_title LIKE ?
+      SELECT 'media', media.id, media.title,
+        replace(media.kind, '_', ' ')
+        || COALESCE(' · ' || artist.name, '')
+        || CASE WHEN media.year IS NULL THEN '' ELSE ' · ' || media.year END
+        FROM media_items AS media LEFT JOIN artists AS artist ON artist.id = media.artist_id
+        WHERE media.normalized_title LIKE ?
     ) LIMIT ?`, [like, like, like, like, like, like, Math.max(1, Math.min(100, limit))]);
     const prefix: Record<string, string> = { artist: "/artist/", album: "/album/", track: "/track/", book: "/book/", media: "/item/" };
     return rows.map((row) => ({ ...row, href: `${prefix[row.type] ?? "/item/"}${row.id}` }));
@@ -1283,14 +1358,20 @@ export class LibraryDb {
 
   // --- ingestion -----------------------------------------------------------
 
-  /** Save a link: classify -> dedupe -> fetch metadata -> upsert -> record. */
-  async saveLink(url: string, via: SaveVia = "web"): Promise<SaveResult> {
+  /**
+   * Save a link: classify -> dedupe -> fetch metadata -> upsert -> record.
+   * Music always saves as music; when it looks like a DJ set the result carries
+   * `suggestDjSet` so the caller can offer to reclassify it. Pass
+   * `opts.asDjSet` to skip straight to the DJ-set kind.
+   */
+  async saveLink(url: string, via: SaveVia = "web", opts: { asDjSet?: boolean } = {}): Promise<SaveResult> {
     const c = classify(url);
     if (!c) return { ok: false, error: "Unrecognized link" };
 
-    const existing = await this.first<{ id: number; title: string | null; status: string; item_kind: ItemKind | null; saved_at: string | null }>(
-      "SELECT id, title, status, item_kind, saved_at FROM item_sources WHERE provider = ? AND item_kind IS ? AND provider_id = ?",
-      [c.provider, c.itemKind, c.providerId],
+    const itemKindFor = (kind: ItemKind | null) => (opts.asDjSet && kind === "track" ? "dj_set" : kind);
+    const existing = await this.first<{ id: number; title: string | null; status: string; item_kind: ItemKind | null; item_id: number | null; saved_at: string | null }>(
+      "SELECT id, title, status, item_kind, item_id, saved_at FROM item_sources WHERE provider = ? AND item_kind IS ? AND provider_id = ?",
+      [c.provider, itemKindFor(c.itemKind), c.providerId],
     );
     if (existing?.saved_at) {
       return {
@@ -1299,6 +1380,7 @@ export class LibraryDb {
         linkId: existing.id,
         status: existing.status,
         itemKind: existing.item_kind,
+        itemId: existing.item_id,
         title: existing.title ?? url,
       };
     }
@@ -1311,7 +1393,10 @@ export class LibraryDb {
       error = e instanceof Error ? e.message : String(e);
     }
 
-    let itemKind = c.itemKind;
+    if (opts.asDjSet && fetched?.kind === "track") fetched = trackToDjSet(fetched);
+    const suggestDjSet = !opts.asDjSet && fetchedLooksLikeDjSet(fetched);
+
+    let itemKind = itemKindFor(c.itemKind);
     let itemId: number | null = null;
     let title = url;
     if (fetched) {
@@ -1328,7 +1413,46 @@ export class LibraryDb {
       provider: c.provider, providerId: c.providerId, itemKind, itemId, url, title, status,
       rawJson: JSON.stringify(fetched ?? (error ? { error } : {})), savedVia: via,
     });
-    return { ok: true, duplicate: saved.duplicate, linkId: saved.id, status, itemKind, title, error };
+    return { ok: true, duplicate: saved.duplicate, linkId: saved.id, status, itemKind, itemId, title, error, suggestDjSet };
+  }
+
+  /**
+   * Reclassify a saved track as a DJ set: the mix becomes a media item credited
+   * to its primary artist and every source that pointed at the track follows it.
+   */
+  async convertTrackToDjSet(trackId: number): Promise<{ id: number; title: string } | null> {
+    const track = await this.first<{ title: string; artist_id: number | null; duration_ms: number | null; artist: string | null; cover_url: string | null }>(
+      `SELECT t.title, t.artist_id, t.duration_ms, a.name AS artist, al.cover_url
+       FROM tracks t
+       LEFT JOIN artists a ON a.id = t.artist_id
+       LEFT JOIN albums al ON al.id = t.album_id
+       WHERE t.id = ?`,
+      [trackId],
+    );
+    if (!track) return null;
+
+    const djSetId = await this.getOrCreateDjSet({
+      kind: "dj_set",
+      title: track.title,
+      artist: track.artist ?? "Unknown",
+      durationMs: track.duration_ms ?? undefined,
+      coverUrl: track.cover_url ?? undefined,
+    });
+
+    // `UPDATE OR IGNORE` leaves behind any source that would collide with one
+    // the DJ set already owns; those are dropped with the track's other rows.
+    await this.env.DB.batch([
+      this.stmt("UPDATE OR IGNORE item_sources SET item_kind = 'dj_set', item_id = ? WHERE item_kind = 'track' AND item_id = ?", [djSetId, trackId]),
+      this.stmt("UPDATE youtube_sync_items SET item_kind = 'dj_set', item_id = ? WHERE item_kind = 'track' AND item_id = ?", [djSetId, trackId]),
+      this.stmt("DELETE FROM item_sources WHERE item_kind = 'track' AND item_id = ?", [trackId]),
+      this.stmt("DELETE FROM enrich_queue WHERE item_kind = 'track' AND item_id = ?", [trackId]),
+      this.stmt("DELETE FROM track_artists WHERE track_id = ?", [trackId]),
+      this.stmt("DELETE FROM tracks WHERE id = ?", [trackId]),
+    ]);
+
+    await this.enqueueEnrich("dj_set", djSetId);
+    await this.enqueueRelated("dj_set", djSetId);
+    return { id: djSetId, title: track.title };
   }
 
   /** Save a name entered by a user, resolving it against a public catalogue when possible. */
@@ -1346,14 +1470,15 @@ export class LibraryDb {
       : kind === "album" ? { kind: "album", title: query, artist: creatorName || "Unknown" }
       : kind === "track" ? { kind: "track", title: query, artist: creatorName || "Unknown" }
       : kind === "book" ? { kind: "book", title: query, author: creatorName || "Unknown" }
+      : kind === "dj_set" ? { kind: "dj_set", title: query, artist: creatorName || "Unknown" }
       : { kind, title: query };
     const provider = resolved?.provider ?? "manual";
     const providerId = resolved?.providerId ?? `${kind}:${normalize(query)}:${normalize(creatorName)}:${kind === "artist" ? requestedArtistType : ""}`;
     const url = resolved?.url ?? `text:${encodeURIComponent(query)}`;
-    const existing = await this.first<{ id: number; title: string | null; status: string; item_kind: ItemKind | null; saved_at: string | null }>(
-      "SELECT id, title, status, item_kind, saved_at FROM item_sources WHERE provider = ? AND item_kind = ? AND provider_id = ?", [provider, kind, providerId],
+    const existing = await this.first<{ id: number; title: string | null; status: string; item_kind: ItemKind | null; item_id: number | null; saved_at: string | null }>(
+      "SELECT id, title, status, item_kind, item_id, saved_at FROM item_sources WHERE provider = ? AND item_kind = ? AND provider_id = ?", [provider, kind, providerId],
     );
-    if (existing?.saved_at) return { ok: true, duplicate: true, linkId: existing.id, status: existing.status, itemKind: existing.item_kind, title: existing.title ?? query };
+    if (existing?.saved_at) return { ok: true, duplicate: true, linkId: existing.id, status: existing.status, itemKind: existing.item_kind, itemId: existing.item_id, title: existing.title ?? query };
     const fetched = resolved?.fetched ?? fallback;
     const up = await this.upsertEntity(fetched);
     if (!(fetched.kind === "artist" && artistType(fetched.artistType) !== "musician")) await this.enqueueEnrich(up.itemKind, up.itemId);
@@ -1363,7 +1488,7 @@ export class LibraryDb {
       provider, providerId, itemKind: up.itemKind, itemId: up.itemId, url, title: up.title, status,
       rawJson: JSON.stringify(resolved?.fetched ?? { query, error: error ?? "No catalogue match" }), savedVia: via,
     });
-    return { ok: true, duplicate: saved.duplicate, linkId: saved.id, status, itemKind: up.itemKind, title: up.title, error: error ?? (resolved ? undefined : "No catalogue match") };
+    return { ok: true, duplicate: saved.duplicate, linkId: saved.id, status, itemKind: up.itemKind, itemId: up.itemId, title: up.title, error: error ?? (resolved ? undefined : "No catalogue match") };
   }
 
   async setTelegramAddMode(chatId: number, userId: number, mode: TelegramAddMode): Promise<void> {
@@ -1627,9 +1752,10 @@ export class LibraryDb {
       for (const artist of artists) await this.enqueueEnrich("artist", artist.artist_id);
       if (!artists.length && t?.artist_id) await this.enqueueEnrich("artist", t.artist_id);
       if (t?.album_id) await this.enqueueEnrich("album", t.album_id);
-    } else if (itemKind === "album") {
-      const al = await this.first<{ artist_id: number | null }>("SELECT artist_id FROM albums WHERE id = ?", [itemId]);
-      if (al?.artist_id) await this.enqueueEnrich("artist", al.artist_id);
+    } else if (itemKind === "album" || itemKind === "dj_set") {
+      const table = itemKind === "album" ? "albums" : "media_items";
+      const row = await this.first<{ artist_id: number | null }>(`SELECT artist_id FROM ${table} WHERE id = ?`, [itemId]);
+      if (row?.artist_id) await this.enqueueEnrich("artist", row.artist_id);
     }
   }
 
@@ -1684,6 +1810,8 @@ export class LibraryDb {
         return this.enrichTrackRow(id);
       case "book":
         return this.enrichBookRow(id);
+      case "dj_set":
+        return this.enrichDjSetRow(id);
       default:
         if (isVisualKind(kind)) return this.enrichMediaRow(id);
     }
@@ -1796,6 +1924,22 @@ export class LibraryDb {
     if (match) await this.recordItemSource(row.kind, id, match.provider, match.id, match.url, true);
   }
 
+  /**
+   * No public catalogue describes DJ sets, so enrichment only takes the source's
+   * own artwork out of the hotlink and into R2.
+   */
+  private async enrichDjSetRow(id: number): Promise<void> {
+    const row = await this.first<{ cover_url: string | null; cover_key: string | null }>(
+      "SELECT cover_url, cover_key FROM media_items WHERE id = ? AND kind = 'dj_set'", [id],
+    );
+    if (!row) return;
+    const coverKey = row.cover_key ?? (row.cover_url ? await cacheImage(this.env, row.cover_url, `dj_set/${id}`) : null);
+    await this.run(
+      "UPDATE media_items SET cover_key = COALESCE(cover_key, ?), enriched_at = datetime('now') WHERE id = ?",
+      [coverKey, id],
+    );
+  }
+
   private async upsertEntity(f: Fetched): Promise<{ itemKind: ItemKind; itemId: number; title: string }> {
     switch (f.kind) {
       case "artist": {
@@ -1814,6 +1958,10 @@ export class LibraryDb {
       case "book": {
         const id = await this.getOrCreateBook(f);
         return { itemKind: "book", itemId: id, title: f.title };
+      }
+      case "dj_set": {
+        const id = await this.getOrCreateDjSet(f);
+        return { itemKind: "dj_set", itemId: id, title: f.title };
       }
       default: {
         const id = await this.getOrCreateMedia(f);
@@ -1879,6 +2027,34 @@ export class LibraryDb {
         `INSERT INTO media_items (kind, title, normalized_title, year, cover_url, description)
          VALUES (?, ?, ?, ?, ?, ?) RETURNING id AS value`,
         [f.kind, f.title, norm, f.year ?? null, f.coverUrl ?? null, f.description ?? null],
+      ),
+    );
+  }
+
+  /** DJ sets are deduped per DJ: the same mix title by two DJs is two entries. */
+  private async getOrCreateDjSet(f: FetchedDjSet): Promise<number> {
+    const norm = normalize(f.title);
+    const artistId = await this.getOrCreateArtist(f.artist || "Unknown", undefined, "musician");
+    const row = await this.first<{ id: number }>(
+      "SELECT id FROM media_items WHERE kind = 'dj_set' AND normalized_title = ? AND artist_id IS ?",
+      [norm, artistId],
+    );
+
+    if (row) {
+      await this.run(
+        `UPDATE media_items SET year = COALESCE(year, ?), duration_ms = COALESCE(duration_ms, ?),
+           cover_url = COALESCE(cover_url, ?), description = COALESCE(description, ?), tags = COALESCE(tags, ?)
+         WHERE id = ?`,
+        [f.year ?? null, f.durationMs ?? null, f.coverUrl ?? null, f.description ?? null, f.tags ?? null, row.id],
+      );
+      return row.id;
+    }
+
+    return Number(
+      await this.scalar(
+        `INSERT INTO media_items (kind, title, normalized_title, artist_id, year, duration_ms, cover_url, description, tags)
+         VALUES ('dj_set', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id AS value`,
+        [f.title, norm, artistId, f.year ?? null, f.durationMs ?? null, f.coverUrl ?? null, f.description ?? null, f.tags ?? null],
       ),
     );
   }
