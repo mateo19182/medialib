@@ -10,8 +10,8 @@ const GOOGLE_PROVIDER = "google";
 const YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl";
 const DAILY_QUOTA_BUDGET = 9500;
 const PLAYLIST_CREATE_UNITS = 50;
-// Search costs 100 units and playlist insertion costs another 50.
-const TRACK_MIGRATION_UNITS = 150;
+const SEARCH_UNITS = 100;
+const INSERT_UNITS = 50;
 export const PLAYLIST_ITEM_LIMIT = 5000;
 
 interface GoogleTokenResponse {
@@ -126,12 +126,16 @@ async function runYouTubeMigrationBatchInternal(env: Env, limit: number): Promis
       result.message = "Daily YouTube quota budget reached.";
       break;
     }
-    if (!(await lib.reserveYoutubeQuota(TRACK_MIGRATION_UNITS, today, DAILY_QUOTA_BUDGET))) {
+    // Items pre-matched off-account (scripts/youtube-matcher.py) skip search.list.
+    const prematched = track.video_id ? { videoId: track.video_id, title: track.video_title ?? track.query } : null;
+    const units = prematched ? INSERT_UNITS : SEARCH_UNITS + INSERT_UNITS;
+    if (!(await lib.reserveYoutubeQuota(units, today, DAILY_QUOTA_BUDGET))) {
       result.message = "Daily YouTube quota budget reached.";
       break;
     }
+    let match: { videoId: string; title: string } | null = prematched;
     try {
-      const match = await searchBestVideo(env, track);
+      match ??= await searchBestVideo(env, track);
       if (!match) {
         await lib.markYoutubeMigrationItem(track.track_id, { status: "skipped", error: "No YouTube match found" });
         result.skipped++;
@@ -146,7 +150,7 @@ async function runYouTubeMigrationBatchInternal(env: Env, limit: number): Promis
           target.item_count = PLAYLIST_ITEM_LIMIT;
           const next = await openPlaylistWithRoom();
           if (!next) {
-            await lib.markYoutubeMigrationItem(track.track_id, { status: "pending", error: "Playlist full; waiting for quota to open the next part." });
+            await lib.markYoutubeMigrationItem(track.track_id, { status: "pending", videoId: match.videoId, videoTitle: match.title, error: "Playlist full; waiting for quota to open the next part." });
             result.message = "Daily YouTube quota budget reached.";
             break;
           }
@@ -165,11 +169,17 @@ async function runYouTubeMigrationBatchInternal(env: Env, limit: number): Promis
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (error instanceof GoogleReconnectError || isTransientYouTubeError(message)) {
-        await lib.markYoutubeMigrationItem(track.track_id, { status: "pending", error: message });
+        // Keep a found video so the retry costs only the insert.
+        await lib.markYoutubeMigrationItem(track.track_id, { status: "pending", videoId: match?.videoId, videoTitle: match?.title, error: message });
         result.message = error instanceof GoogleReconnectError ? message : "YouTube returned a transient error; this track will retry in a later batch.";
         break;
       }
-      await lib.markYoutubeMigrationItem(track.track_id, { status: "error", error: message });
+      if (prematched && isRejectedVideoError(message)) {
+        await lib.rejectYoutubeMigrationMatch(track.track_id, message);
+        result.processed++;
+        continue;
+      }
+      await lib.markYoutubeMigrationItem(track.track_id, { status: "error", videoId: match?.videoId, videoTitle: match?.title, error: message });
       result.failed++;
     }
     result.processed++;
@@ -306,6 +316,11 @@ function splitArtistNames(value: string): string[] {
 
 function isTransientYouTubeError(message: string): boolean {
   return /\b(409|429|500|502|503|504)\b|SERVICE_UNAVAILABLE|quotaExceeded|rateLimitExceeded/i.test(message);
+}
+
+// The video itself was refused (deleted, private, bad id); playlist or auth errors keep the match.
+function isRejectedVideoError(message: string): boolean {
+  return /videoNotFound|invalidResourceId/.test(message);
 }
 
 function isPlaylistFullError(error: unknown): boolean {

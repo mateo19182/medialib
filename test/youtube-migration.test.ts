@@ -127,3 +127,63 @@ it("clears the reconnect message once Google authorizes again", async () => {
 
   expect((await lib.youtubeMigrationStatus()).message).not.toMatch(/^Reconnect Google/);
 });
+
+it("inserts pre-matched items first without calling search.list", async () => {
+  const lib = await startWithOneTrack(9931);
+  await lib.importChunk({ artists: [{ id: 9933, name: "Unmatched artist", normalized_name: "unmatched artist" }], tracks: [{ id: 9934, title: "Unmatched track", normalized_title: "unmatched track", artist_id: 9933 }] });
+  await lib.startYoutubeMigration();
+  await lib.addYoutubeMigrationPlaylist(1, "part-one");
+  await env.DB.prepare("UPDATE youtube_migration_items SET video_id = 'pre', video_title = 'Pre title', matched_at = datetime('now') WHERE track_id = 9934").run();
+  const yt = mockYouTube(() => new Response(JSON.stringify({ id: "item" })));
+
+  await expect(runYouTubeMigrationBatch(configured, 1)).resolves.toMatchObject({ processed: 1, added: 1 });
+
+  expect(yt.fetchMock).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(String(yt.fetchMock.mock.calls[0][1]?.body)).snippet.resourceId.videoId).toBe("pre");
+  expect(await lib.youtubeMigrationStatus()).toMatchObject({ quota_used: 50 });
+  expect(await env.DB.prepare("SELECT status, video_id, video_title FROM youtube_migration_items WHERE track_id = 9934").first())
+    .toEqual({ status: "added", video_id: "pre", video_title: "Pre title" });
+
+  // The unmatched item still takes the search path once no pre-matched items remain.
+  await expect(runYouTubeMigrationBatch(configured, 1)).resolves.toMatchObject({ added: 1 });
+  expect(yt.fetchMock).toHaveBeenCalledTimes(3);
+  expect(await lib.youtubeMigrationStatus()).toMatchObject({ quota_used: 200 });
+});
+
+it("sends a pre-matched item back to the search path when YouTube rejects its video", async () => {
+  const lib = await startWithOneTrack(9941);
+  await lib.addYoutubeMigrationPlaylist(1, "part-one");
+  await env.DB.prepare("UPDATE youtube_migration_items SET video_id = 'gone' WHERE track_id = 9942").run();
+  const notFound = JSON.stringify({ error: { code: 404, errors: [{ reason: "videoNotFound" }] } });
+  mockYouTube(() => new Response(notFound, { status: 404 }));
+
+  await expect(runYouTubeMigrationBatch(configured, 1)).resolves.toMatchObject({ processed: 1, added: 0, failed: 0 });
+
+  const item = await env.DB.prepare("SELECT status, video_id, matched_at IS NOT NULL AS tried, match_note FROM youtube_migration_items WHERE track_id = 9942").first();
+  expect(item).toMatchObject({ status: "pending", video_id: null, tried: 1, match_note: expect.stringContaining("videoNotFound") });
+});
+
+it("keeps the found video when the insert hits a transient error", async () => {
+  const lib = await startWithOneTrack(9951);
+  await lib.addYoutubeMigrationPlaylist(1, "part-one");
+  mockYouTube(() => new Response("backend error", { status: 503 }));
+
+  await expect(runYouTubeMigrationBatch(configured, 1)).resolves.toMatchObject({ added: 0, failed: 0 });
+
+  expect(await env.DB.prepare("SELECT status, video_id FROM youtube_migration_items WHERE track_id = 9952").first())
+    .toEqual({ status: "pending", video_id: "vid" });
+});
+
+it("keeps pre-matched videos when the insert fails for a non-video reason", async () => {
+  const lib = await startWithOneTrack(9961);
+  await lib.addYoutubeMigrationPlaylist(1, "part-one");
+  await env.DB.prepare("UPDATE youtube_migration_items SET video_id = 'kept' WHERE track_id = 9962").run();
+  const missing = JSON.stringify({ error: { code: 404, errors: [{ reason: "playlistNotFound" }] } });
+  mockYouTube(() => new Response(missing, { status: 404 }));
+
+  await runYouTubeMigrationBatch(configured, 1);
+
+  // Same outcome as the search path (marked error), but the match is neither rejected nor lost.
+  expect(await env.DB.prepare("SELECT status, video_id, matched_at FROM youtube_migration_items WHERE track_id = 9962").first())
+    .toEqual({ status: "error", video_id: "kept", matched_at: null });
+});

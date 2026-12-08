@@ -191,7 +191,7 @@ describe("Library DB", () => {
     expect(status.status).toBe("running");
     expect(status.items_total).toBeGreaterThanOrEqual(1);
     expect(await lib.youtubePendingMigrationTracks(25)).toContainEqual(
-      { track_id: 7101, title: "Migration Song", artists: "Migration Artist", query: "Migration Artist - Migration Song" },
+      { track_id: 7101, title: "Migration Song", artists: "Migration Artist", query: "Migration Artist - Migration Song", video_id: null, video_title: null },
     );
   });
 

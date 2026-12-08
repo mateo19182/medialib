@@ -284,6 +284,9 @@ export interface YouTubeMigrationTrack {
   query: string;
   title: string;
   artists: string;
+  /** Pre-matched by the off-account matcher; the Worker then skips search.list. */
+  video_id: string | null;
+  video_title: string | null;
 }
 
 export interface OAuthState {
@@ -553,10 +556,11 @@ export class LibraryDb {
 
   async youtubePendingMigrationTracks(limit = 5): Promise<YouTubeMigrationTrack[]> {
     return this.all<YouTubeMigrationTrack>(
-      `SELECT track_id, query, title, artists
+      // Pre-matched items first; the order matches idx_youtube_migration_items_prematched.
+      `SELECT track_id, query, title, artists, video_id, video_title
        FROM youtube_migration_items
        WHERE status = 'pending'
-       ORDER BY track_id
+       ORDER BY video_id IS NULL, track_id
        LIMIT ?`,
       [Math.max(1, Math.min(25, Math.floor(limit)))],
     );
@@ -635,6 +639,17 @@ export class LibraryDb {
       await update.run();
     }
     await this.refreshYoutubeMigrationCounts(result.error ?? null);
+  }
+
+  /** YouTube refused a pre-matched video: drop it so the item takes the search path; the matcher won't retry it. */
+  async rejectYoutubeMigrationMatch(trackId: number, error: string): Promise<void> {
+    await this.run(
+      `UPDATE youtube_migration_items
+       SET video_id = NULL, video_title = NULL, error = ?, match_note = ?,
+           matched_at = COALESCE(matched_at, datetime('now')), updated_at = datetime('now')
+       WHERE track_id = ? AND status = 'pending'`,
+      [error.slice(0, 500), `Insert rejected: ${error}`.slice(0, 500), trackId],
+    );
   }
 
   async noteYoutubeMigration(message: string): Promise<void> {
