@@ -147,3 +147,25 @@ pnpm deploy
 Then open `/migrate`, connect Google, and start the migration. Progress is
 stored in D1 and drained in small cron batches so the job resumes across deploys
 and respects the daily YouTube quota budget.
+
+### Off-account matching
+
+Search costs 100 of the 10,000 daily units and the playlist insert 50, so the
+Worker alone adds about 60 tracks a day. `scripts/youtube-matcher.py` runs
+hourly on a server, searches YouTube Music anonymously (no Google account,
+cookies or OAuth) and writes the chosen `video_id` with a `match_note` into
+pending items. The Worker inserts those first for 50 units each (about 190 a
+day) and keeps the search path for items the matcher missed or has not reached.
+A video YouTube refuses to insert goes back to the search path.
+
+The matcher needs Wrangler logged in (`npx wrangler whoami`) and `uv`. It takes
+30 items per run with a few seconds between searches, skips runs while 600
+matched items already wait, and pauses six hours after a 429 or bot check.
+`--dry-run` searches and prints without writing.
+
+```bash
+wrangler d1 migrations apply medialib-db --remote   # 0014 adds match_note, matched_at
+install -m 755 scripts/youtube-matcher.py ~/.local/bin/medialib-youtube-matcher
+cp scripts/systemd/medialib-youtube-matcher.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now medialib-youtube-matcher.timer
+```
